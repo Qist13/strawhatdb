@@ -7,4 +7,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
-add_executable(strawhatdb src/main.cpp)
+add_executable(strawhatdb
+    src/main.cpp
+    src/statement.cpp
+    src/table.cpp
+)
