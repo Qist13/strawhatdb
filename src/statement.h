@@ -25,7 +25,6 @@ enum class PrepareResult {
 
 enum class ExecuteResult {
     Success,
-    TableFull,
 };
 
 // Phase 1: turn text into a Statement (later: the SQL parser).

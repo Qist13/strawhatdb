@@ -72,9 +72,6 @@ void run_repl(Table& table) {
             case ExecuteResult::Success:
                 std::cout << "Executed.\n";
                 break;
-            case ExecuteResult::TableFull:
-                std::cout << "Error: Table full.\n";
-                break;
         }
     }
 }

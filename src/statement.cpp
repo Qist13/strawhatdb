@@ -74,14 +74,11 @@ PrepareResult prepare_statement(const std::string& input, Statement& statement) 
 ExecuteResult execute_statement(const Statement& statement, Table& table) {
     switch (statement.type) {
         case StatementType::Insert:
-            if (table.is_full()) {
-                return ExecuteResult::TableFull;
-            }
             table.insert_row(statement.row_to_insert);
             return ExecuteResult::Success;
 
         case StatementType::Select:
-            for (std::size_t i = 0; i < table.num_rows(); ++i) {
+            for (uint64_t i = 0; i < table.num_rows(); ++i) {
                 print_row(table.read_row(i));
             }
             return ExecuteResult::Success;

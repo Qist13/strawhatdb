@@ -4,7 +4,8 @@
 #include <cstdint>
 #include <string>
 
-#include "pager.h"
+#include "buffer_pool.h"
+#include "disk_manager.h"
 
 // ---- Row: the hardcoded schema (id, username, email) ----
 
@@ -35,37 +36,40 @@ void deserialize_row(const char* source, Row& destination);
 // ---- Table: rows packed into fixed-size pages, backed by a file ----
 
 constexpr std::size_t ROWS_PER_PAGE = PAGE_SIZE / ROW_SIZE;
-constexpr std::size_t TABLE_MAX_ROWS = ROWS_PER_PAGE * TABLE_MAX_PAGES;
+constexpr std::size_t DEFAULT_POOL_SIZE = 64;  // frames = 256 KiB of cache
 
-// File format: page i lives at byte offset i * PAGE_SIZE. Every page except
-// the last is written in full; the last page is written only up to its last
-// row. That lets us recover num_rows from the file length alone.
+// File format:
+//   page 0      header: magic, format version, row count
+//   page 1..N   rows, ROWS_PER_PAGE per page, in insertion order
+// Every page is a full PAGE_SIZE bytes, so the file length is always a
+// multiple of PAGE_SIZE.
 class Table {
 public:
     // Opens (or creates) the database file. Throws std::runtime_error.
-    explicit Table(const std::string& filename);
+    explicit Table(const std::string& filename, std::size_t pool_size = DEFAULT_POOL_SIZE);
     // Flushes if close() wasn't called.
     ~Table();
 
     Table(const Table&) = delete;
     Table& operator=(const Table&) = delete;
 
-    // Writes all cached pages to disk. Throws std::runtime_error.
+    // Writes the header and all dirty pages, then fsyncs.
+    // Throws std::runtime_error.
     void close();
 
-    std::size_t num_rows() const { return num_rows_; }
-    bool is_full() const { return num_rows_ >= TABLE_MAX_ROWS; }
+    uint64_t num_rows() const { return num_rows_; }
 
-    // Caller must check is_full() first.
     void insert_row(const Row& row);
-    // Caller must ensure row_num < num_rows(). Non-const: may read from disk.
-    Row read_row(std::size_t row_num);
+    // Caller must ensure row_num < num_rows().
+    Row read_row(uint64_t row_num);
 
 private:
-    // Returns a pointer to where row `row_num` lives inside its page.
-    char* row_slot(std::size_t row_num);
+    void write_header();
 
-    Pager pager_;
-    std::size_t num_rows_ = 0;
+    // Declaration order matters: members are destroyed in reverse, so the
+    // pool (which references disk_) goes away before disk_ does.
+    DiskManager disk_;
+    BufferPool pool_;
+    uint64_t num_rows_ = 0;
     bool closed_ = false;
 };
