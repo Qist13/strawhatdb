@@ -1,38 +1,48 @@
 #pragma once
 
-#include <cstdint>
 #include <string>
+#include <variant>
+#include <vector>
 
-#include "row.h"
-#include "table.h"
+#include "database.h"
+#include "schema.h"
 
-enum class StatementType {
-    Insert,
-    Select,
-    Delete,
+// Temporary command syntax, until the SQL parser (step 8) replaces it:
+//
+//   create table <name> <column>:<type> ...     types: int, text, bool
+//   insert <table> <value> ...
+//   select <table>
+//   delete <table> <column> <value>
+//
+// Values are whitespace-separated, so text can't contain spaces yet.
+// Names are case-insensitive (stored lowercase).
+
+struct CreateTableStmt {
+    std::string table;
+    Schema schema;
 };
 
-struct Statement {
-    StatementType type = StatementType::Select;
-    Row row_to_insert;     // Insert
-    uint32_t id_to_delete = 0;  // Delete
+// Values stay as raw text here: we can't know their types until we look up
+// the table's schema at execution time.
+struct InsertStmt {
+    std::string table;
+    std::vector<std::string> values;
 };
 
-enum class PrepareResult {
-    Success,
-    SyntaxError,
-    StringTooLong,
-    NegativeId,
-    IdOutOfRange,
-    Unrecognized,
+struct SelectStmt {
+    std::string table;
 };
 
-enum class ExecuteResult {
-    Success,
+struct DeleteStmt {
+    std::string table;
+    std::string column;
+    std::string value;
 };
 
-// Phase 1: turn text into a Statement (later: the SQL parser).
-PrepareResult prepare_statement(const std::string& input, Statement& statement);
+using Statement = std::variant<CreateTableStmt, InsertStmt, SelectStmt, DeleteStmt>;
 
-// Phase 2: run the Statement against the table (later: the executor).
-ExecuteResult execute_statement(const Statement& statement, Table& table);
+// Phase 1: text -> Statement. Throws DbError on bad syntax.
+Statement parse_statement(const std::string& input);
+
+// Phase 2: run it. Prints results. Throws DbError on user errors.
+void execute_statement(const Statement& statement, Database& db);

@@ -9,6 +9,7 @@
 namespace {
 constexpr std::size_t NUM_SLOTS_OFFSET = 0;
 constexpr std::size_t FREE_END_OFFSET = 2;
+constexpr std::size_t NEXT_PAGE_OFFSET = 4;
 }  // namespace
 
 // PAGE_SIZE itself must fit in free_end (u16).
@@ -17,9 +18,14 @@ static_assert(PAGE_SIZE <= UINT16_MAX);
 void SlottedPage::init() {
     write_u16(data_ + NUM_SLOTS_OFFSET, 0);
     write_u16(data_ + FREE_END_OFFSET, static_cast<uint16_t>(PAGE_SIZE));
+    write_u32(data_ + NEXT_PAGE_OFFSET, 0);
 }
 
 uint16_t SlottedPage::num_slots() const { return read_u16(data_ + NUM_SLOTS_OFFSET); }
+
+page_id_t SlottedPage::next_page() const { return read_u32(data_ + NEXT_PAGE_OFFSET); }
+
+void SlottedPage::set_next_page(page_id_t page_id) { write_u32(data_ + NEXT_PAGE_OFFSET, page_id); }
 
 uint16_t SlottedPage::free_end() const { return read_u16(data_ + FREE_END_OFFSET); }
 

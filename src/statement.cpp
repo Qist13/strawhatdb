@@ -1,124 +1,158 @@
 #include "statement.h"
 
-#include <charconv>
+#include <algorithm>
+#include <cctype>
 #include <iostream>
-#include <limits>
 #include <sstream>
-#include <vector>
+
+#include "error.h"
+#include "tuple.h"
 
 namespace {
 
-// Parses a non-negative 32-bit id.
-PrepareResult parse_id(const std::string& text, uint32_t& out) {
-    // Parse into a wider signed type so we can detect negatives/overflow.
-    int64_t id = 0;
-    const char* first = text.data();
-    const char* last = first + text.size();
-    auto [ptr, ec] = std::from_chars(first, last, id);
-    if (ec == std::errc::result_out_of_range) {
-        return PrepareResult::IdOutOfRange;
-    }
-    if (ec != std::errc() || ptr != last) {
-        return PrepareResult::SyntaxError;
-    }
-    if (id < 0) {
-        return PrepareResult::NegativeId;
-    }
-    if (id > std::numeric_limits<uint32_t>::max()) {
-        return PrepareResult::IdOutOfRange;
-    }
-    out = static_cast<uint32_t>(id);
-    return PrepareResult::Success;
+std::string lowercase(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
 }
 
-// Syntax: insert <id> <username> <email>
-PrepareResult prepare_insert(std::istringstream& args, Statement& statement) {
-    std::string id_str, username, email, extra;
-    if (!(args >> id_str >> username >> email) || (args >> extra)) {
-        return PrepareResult::SyntaxError;
-    }
-
-    uint32_t id = 0;
-    if (auto result = parse_id(id_str, id); result != PrepareResult::Success) {
-        return result;
-    }
-
-    if (username.size() > COLUMN_USERNAME_SIZE || email.size() > COLUMN_EMAIL_SIZE) {
-        return PrepareResult::StringTooLong;
-    }
-
-    statement.type = StatementType::Insert;
-    statement.row_to_insert = Row{id, std::move(username), std::move(email)};
-    return PrepareResult::Success;
+std::vector<std::string> split_words(const std::string& input) {
+    std::istringstream stream(input);
+    std::vector<std::string> words;
+    for (std::string w; stream >> w;) words.push_back(w);
+    return words;
 }
 
-// Syntax: delete <id>   (deletes every row with that id)
-PrepareResult prepare_delete(std::istringstream& args, Statement& statement) {
-    std::string id_str, extra;
-    if (!(args >> id_str) || (args >> extra)) {
-        return PrepareResult::SyntaxError;
-    }
-    if (auto result = parse_id(id_str, statement.id_to_delete); result != PrepareResult::Success) {
-        return result;
-    }
-    statement.type = StatementType::Delete;
-    return PrepareResult::Success;
+[[noreturn]] void syntax_error(const std::string& usage) {
+    throw DbError("Syntax error. Usage: " + usage);
 }
 
-void print_row(const Row& row) {
-    std::cout << '(' << row.id << ", " << row.username << ", " << row.email << ")\n";
+Statement parse_create(const std::vector<std::string>& w) {
+    const char* usage = "create table <name> <column>:<type> ...";
+    if (w.size() < 4 || lowercase(w[1]) != "table") syntax_error(usage);
+
+    CreateTableStmt stmt;
+    stmt.table = lowercase(w[2]);
+    for (std::size_t i = 3; i < w.size(); ++i) {
+        auto colon = w[i].find(':');
+        if (colon == std::string::npos) syntax_error(usage);
+        std::string type_str = lowercase(w[i].substr(colon + 1));
+        auto type = parse_type(type_str);
+        if (!type) {
+            throw DbError("Unknown type '" + type_str + "' (use int, text or bool)");
+        }
+        stmt.schema.columns.push_back({lowercase(w[i].substr(0, colon)), *type});
+    }
+    return stmt;
 }
+
+Statement parse_insert(const std::vector<std::string>& w) {
+    if (w.size() < 3) syntax_error("insert <table> <value> ...");
+    return InsertStmt{lowercase(w[1]), {w.begin() + 2, w.end()}};
+}
+
+Statement parse_select(const std::vector<std::string>& w) {
+    if (w.size() != 2) syntax_error("select <table>");
+    return SelectStmt{lowercase(w[1])};
+}
+
+Statement parse_delete(const std::vector<std::string>& w) {
+    if (w.size() != 4) syntax_error("delete <table> <column> <value>");
+    return DeleteStmt{lowercase(w[1]), lowercase(w[2]), w[3]};
+}
+
+TableInfo& lookup(Database& db, const std::string& name) {
+    TableInfo* table = db.catalog().find_table(name);
+    if (!table) {
+        throw DbError("No such table: " + name);
+    }
+    return *table;
+}
+
+void require_writable(const TableInfo& table) {
+    if (table.is_system) {
+        throw DbError("Table " + table.name + " is read-only");
+    }
+}
+
+void print_tuple(const Tuple& tuple) {
+    std::cout << '(';
+    for (std::size_t i = 0; i < tuple.size(); ++i) {
+        if (i) std::cout << ", ";
+        std::cout << value_to_string(tuple[i]);
+    }
+    std::cout << ")\n";
+}
+
+// One overload per statement kind; std::visit picks the right one.
+struct Executor {
+    Database& db;
+
+    void operator()(const CreateTableStmt& stmt) {
+        db.catalog().create_table(stmt.table, stmt.schema);
+    }
+
+    void operator()(const InsertStmt& stmt) {
+        TableInfo& table = lookup(db, stmt.table);
+        require_writable(table);
+        const auto& columns = table.schema.columns;
+        if (stmt.values.size() != columns.size()) {
+            throw DbError("Table " + table.name + " has " + std::to_string(columns.size()) +
+                          " columns, got " + std::to_string(stmt.values.size()) + " values");
+        }
+
+        // "Binding": now that we know the schema, give each value its type.
+        Tuple tuple;
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            tuple.push_back(parse_value(stmt.values[i], columns[i].type));
+        }
+        table.heap->insert(serialize_tuple(table.schema, tuple));
+    }
+
+    void operator()(const SelectStmt& stmt) {
+        TableInfo& table = lookup(db, stmt.table);
+        TableScan scan(*table.heap);
+        while (auto entry = scan.next()) {
+            print_tuple(deserialize_tuple(table.schema, entry->second));
+        }
+    }
+
+    void operator()(const DeleteStmt& stmt) {
+        TableInfo& table = lookup(db, stmt.table);
+        require_writable(table);
+        auto index = table.schema.find(stmt.column);
+        if (!index) {
+            throw DbError("No column " + stmt.column + " in table " + table.name);
+        }
+        Value target = parse_value(stmt.value, table.schema.columns[*index].type);
+
+        std::size_t deleted = 0;
+        TableScan scan(*table.heap);
+        while (auto entry = scan.next()) {
+            Tuple tuple = deserialize_tuple(table.schema, entry->second);
+            if (tuple[*index] == target) {
+                table.heap->erase(entry->first);
+                ++deleted;
+            }
+        }
+        std::cout << "Deleted " << deleted << (deleted == 1 ? " row.\n" : " rows.\n");
+    }
+};
 
 }  // namespace
 
-PrepareResult prepare_statement(const std::string& input, Statement& statement) {
-    std::istringstream stream(input);
-    std::string keyword;
-    stream >> keyword;
+Statement parse_statement(const std::string& input) {
+    auto words = split_words(input);
+    if (words.empty()) syntax_error("create | insert | select | delete ...");
 
-    if (keyword == "insert") {
-        return prepare_insert(stream, statement);
-    }
-    if (keyword == "delete") {
-        return prepare_delete(stream, statement);
-    }
-    if (keyword == "select") {
-        std::string extra;
-        if (stream >> extra) {
-            return PrepareResult::SyntaxError;
-        }
-        statement.type = StatementType::Select;
-        return PrepareResult::Success;
-    }
-    return PrepareResult::Unrecognized;
+    std::string keyword = lowercase(words[0]);
+    if (keyword == "create") return parse_create(words);
+    if (keyword == "insert") return parse_insert(words);
+    if (keyword == "select") return parse_select(words);
+    if (keyword == "delete") return parse_delete(words);
+    throw DbError("Unrecognized statement: " + words[0]);
 }
 
-ExecuteResult execute_statement(const Statement& statement, Table& table) {
-    switch (statement.type) {
-        case StatementType::Insert:
-            table.insert_row(statement.row_to_insert);
-            return ExecuteResult::Success;
-
-        case StatementType::Select: {
-            TableScan scan(table);
-            while (auto entry = scan.next()) {
-                print_row(entry->second);
-            }
-            return ExecuteResult::Success;
-        }
-
-        case StatementType::Delete: {
-            std::size_t deleted = 0;
-            TableScan scan(table);
-            while (auto entry = scan.next()) {
-                if (entry->second.id == statement.id_to_delete) {
-                    table.delete_row(entry->first);
-                    ++deleted;
-                }
-            }
-            std::cout << "Deleted " << deleted << (deleted == 1 ? " row.\n" : " rows.\n");
-            return ExecuteResult::Success;
-        }
-    }
-    return ExecuteResult::Success;  // unreachable; silences -Wreturn-type
+void execute_statement(const Statement& statement, Database& db) {
+    std::visit(Executor{db}, statement);
 }

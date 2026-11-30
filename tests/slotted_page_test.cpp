@@ -1,4 +1,4 @@
-// Unit tests for SlottedPage and row encoding.
+// Unit tests for SlottedPage.
 #undef NDEBUG
 #include <array>
 #include <cassert>
@@ -7,7 +7,6 @@
 #include <string_view>
 #include <vector>
 
-#include "row.h"
 #include "slotted_page.h"
 
 namespace {
@@ -95,25 +94,14 @@ void test_compaction_keeps_slots_stable() {
     }
 }
 
-void test_row_round_trip() {
-    Row r{42, "alice", "alice@example.com"};
-    auto bytes = serialize_row(r);
-    assert(bytes.size() == 4 + 2 + 5 + 2 + 17);  // only as big as the data
-    assert(deserialize_row(bytes) == r);
-
-    Row empty{0, "", ""};
-    assert(deserialize_row(serialize_row(empty)) == empty);
-}
-
-void test_corrupt_row_rejected() {
-    auto bytes = serialize_row(Row{1, "bob", "b@x"});
-    bool threw = false;
-    try {
-        deserialize_row(std::span<const char>(bytes.data(), bytes.size() - 1));
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    assert(threw);
+void test_next_page_link() {
+    Page p;
+    assert(p.view.next_page() == 0);  // init: no next page
+    p.view.set_next_page(1234);
+    assert(p.view.next_page() == 1234);
+    // The link lives in the header, so records don't disturb it.
+    assert(p.view.insert(bytes_of("data")));
+    assert(p.view.next_page() == 1234);
 }
 
 }  // namespace
@@ -124,8 +112,7 @@ int main() {
     test_fills_up_exactly();
     test_erase_and_reuse_slot();
     test_compaction_keeps_slots_stable();
-    test_row_round_trip();
-    test_corrupt_row_rejected();
+    test_next_page_link();
     std::cout << "All slotted page tests passed\n";
     return 0;
 }

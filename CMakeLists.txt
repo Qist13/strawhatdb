@@ -10,11 +10,14 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 # Everything except main(), so tests can link against it too.
 add_library(strawhat_core
     src/buffer_pool.cpp
+    src/catalog.cpp
+    src/database.cpp
     src/disk_manager.cpp
-    src/row.cpp
     src/slotted_page.cpp
     src/statement.cpp
-    src/table.cpp
+    src/table_heap.cpp
+    src/tuple.cpp
+    src/value.cpp
 )
 target_include_directories(strawhat_core PUBLIC src)
 
@@ -31,3 +34,7 @@ add_test(NAME buffer_pool_test COMMAND buffer_pool_test)
 add_executable(slotted_page_test tests/slotted_page_test.cpp)
 target_link_libraries(slotted_page_test PRIVATE strawhat_core)
 add_test(NAME slotted_page_test COMMAND slotted_page_test)
+
+add_executable(catalog_test tests/catalog_test.cpp)
+target_link_libraries(catalog_test PRIVATE strawhat_core)
+add_test(NAME catalog_test COMMAND catalog_test)
