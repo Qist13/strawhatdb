@@ -1,9 +1,10 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <string>
+
+#include "pager.h"
 
 // ---- Row: the hardcoded schema (id, username, email) ----
 
@@ -31,29 +32,40 @@ constexpr std::size_t ROW_SIZE = EMAIL_OFFSET + EMAIL_SIZE;
 void serialize_row(const Row& source, char* destination);
 void deserialize_row(const char* source, Row& destination);
 
-// ---- Table: rows packed into fixed-size pages ----
+// ---- Table: rows packed into fixed-size pages, backed by a file ----
 
-constexpr std::size_t PAGE_SIZE = 4096;
-constexpr std::size_t TABLE_MAX_PAGES = 100;
 constexpr std::size_t ROWS_PER_PAGE = PAGE_SIZE / ROW_SIZE;
 constexpr std::size_t TABLE_MAX_ROWS = ROWS_PER_PAGE * TABLE_MAX_PAGES;
 
+// File format: page i lives at byte offset i * PAGE_SIZE. Every page except
+// the last is written in full; the last page is written only up to its last
+// row. That lets us recover num_rows from the file length alone.
 class Table {
 public:
+    // Opens (or creates) the database file. Throws std::runtime_error.
+    explicit Table(const std::string& filename);
+    // Flushes if close() wasn't called.
+    ~Table();
+
+    Table(const Table&) = delete;
+    Table& operator=(const Table&) = delete;
+
+    // Writes all cached pages to disk. Throws std::runtime_error.
+    void close();
+
     std::size_t num_rows() const { return num_rows_; }
     bool is_full() const { return num_rows_ >= TABLE_MAX_ROWS; }
 
     // Caller must check is_full() first.
     void insert_row(const Row& row);
-    // Caller must ensure row_num < num_rows().
-    Row read_row(std::size_t row_num) const;
+    // Caller must ensure row_num < num_rows(). Non-const: may read from disk.
+    Row read_row(std::size_t row_num);
 
 private:
-    // Returns a pointer to where row `row_num` lives, allocating its page
-    // on first use.
+    // Returns a pointer to where row `row_num` lives inside its page.
     char* row_slot(std::size_t row_num);
-    const char* row_slot(std::size_t row_num) const;
 
+    Pager pager_;
     std::size_t num_rows_ = 0;
-    std::array<std::unique_ptr<char[]>, TABLE_MAX_PAGES> pages_;
+    bool closed_ = false;
 };

@@ -1,3 +1,4 @@
+#include <exception>
 #include <iostream>
 #include <string>
 
@@ -17,8 +18,8 @@ MetaCommandResult handle_meta_command(const std::string& line) {
     return MetaCommandResult::Unrecognized;
 }
 
-int main() {
-    Table table;
+// Runs until .exit or end of input.
+void run_repl(Table& table) {
     std::string line;
 
     while (true) {
@@ -38,7 +39,7 @@ int main() {
         if (line[0] == '.') {
             switch (handle_meta_command(line)) {
                 case MetaCommandResult::Exit:
-                    return 0;
+                    return;
                 case MetaCommandResult::Unrecognized:
                     std::cout << "Unrecognized command: " << line << '\n';
                     break;
@@ -76,6 +77,21 @@ int main() {
                 break;
         }
     }
+}
 
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <database file>\n";
+        return 1;
+    }
+
+    try {
+        Table table(argv[1]);
+        run_repl(table);
+        table.close();  // flush pages to disk
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << '\n';
+        return 1;
+    }
     return 0;
 }

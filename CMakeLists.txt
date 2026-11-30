@@ -9,6 +9,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 add_executable(strawhatdb
     src/main.cpp
+    src/pager.cpp
     src/statement.cpp
     src/table.cpp
 )
