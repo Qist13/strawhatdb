@@ -1,17 +1,21 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
+#include "row.h"
 #include "table.h"
 
 enum class StatementType {
     Insert,
     Select,
+    Delete,
 };
 
 struct Statement {
     StatementType type = StatementType::Select;
-    Row row_to_insert;  // only used by Insert
+    Row row_to_insert;     // Insert
+    uint32_t id_to_delete = 0;  // Delete
 };
 
 enum class PrepareResult {

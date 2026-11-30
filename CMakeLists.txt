@@ -11,6 +11,8 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 add_library(strawhat_core
     src/buffer_pool.cpp
     src/disk_manager.cpp
+    src/row.cpp
+    src/slotted_page.cpp
     src/statement.cpp
     src/table.cpp
 )
@@ -25,3 +27,7 @@ enable_testing()
 add_executable(buffer_pool_test tests/buffer_pool_test.cpp)
 target_link_libraries(buffer_pool_test PRIVATE strawhat_core)
 add_test(NAME buffer_pool_test COMMAND buffer_pool_test)
+
+add_executable(slotted_page_test tests/slotted_page_test.cpp)
+target_link_libraries(slotted_page_test PRIVATE strawhat_core)
+add_test(NAME slotted_page_test COMMAND slotted_page_test)

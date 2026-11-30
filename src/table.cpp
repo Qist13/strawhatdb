@@ -1,48 +1,25 @@
 #include "table.h"
 
-#include <cassert>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+
+#include "bytes.h"
 
 namespace {
 
 // ---- Header page layout (page 0) ----
 constexpr char MAGIC[8] = {'S', 'T', 'R', 'A', 'W', 'H', 'A', 'T'};
-constexpr uint32_t FORMAT_VERSION = 1;
+constexpr uint32_t FORMAT_VERSION = 2;  // v2: slotted pages
 
 constexpr std::size_t MAGIC_OFFSET = 0;
 constexpr std::size_t VERSION_OFFSET = MAGIC_OFFSET + sizeof(MAGIC);
-constexpr std::size_t NUM_ROWS_OFFSET = VERSION_OFFSET + sizeof(FORMAT_VERSION);
+constexpr std::size_t NUM_DATA_PAGES_OFFSET = VERSION_OFFSET + 4;
 
 constexpr page_id_t HEADER_PAGE = 0;
 constexpr page_id_t FIRST_DATA_PAGE = 1;
 
-page_id_t page_for_row(uint64_t row_num) {
-    uint64_t page = FIRST_DATA_PAGE + row_num / ROWS_PER_PAGE;
-    if (page > UINT32_MAX) {
-        throw std::runtime_error("Table too large");
-    }
-    return static_cast<page_id_t>(page);
-}
-
-std::size_t offset_in_page(uint64_t row_num) {
-    return static_cast<std::size_t>(row_num % ROWS_PER_PAGE) * ROW_SIZE;
-}
-
 }  // namespace
-
-void serialize_row(const Row& source, char* destination) {
-    std::memcpy(destination + ID_OFFSET, &source.id, ID_SIZE);
-    std::memcpy(destination + USERNAME_OFFSET, source.username, USERNAME_SIZE);
-    std::memcpy(destination + EMAIL_OFFSET, source.email, EMAIL_SIZE);
-}
-
-void deserialize_row(const char* source, Row& destination) {
-    std::memcpy(&destination.id, source + ID_OFFSET, ID_SIZE);
-    std::memcpy(destination.username, source + USERNAME_OFFSET, USERNAME_SIZE);
-    std::memcpy(destination.email, source + EMAIL_OFFSET, EMAIL_SIZE);
-}
 
 Table::Table(const std::string& filename, std::size_t pool_size)
     : disk_(filename), pool_(disk_, pool_size) {
@@ -66,19 +43,15 @@ Table::Table(const std::string& filename, std::size_t pool_size)
     if (std::memcmp(data + MAGIC_OFFSET, MAGIC, sizeof(MAGIC)) != 0) {
         throw std::runtime_error("Not a strawhatdb file (bad magic number)");
     }
-    uint32_t version = 0;
-    std::memcpy(&version, data + VERSION_OFFSET, sizeof(version));
+    uint32_t version = read_u32(data + VERSION_OFFSET);
     if (version != FORMAT_VERSION) {
-        throw std::runtime_error("Unsupported file format version " + std::to_string(version));
+        throw std::runtime_error("Unsupported file format version " + std::to_string(version) +
+                                 " (expected " + std::to_string(FORMAT_VERSION) + ")");
     }
-    std::memcpy(&num_rows_, data + NUM_ROWS_OFFSET, sizeof(num_rows_));
+    num_data_pages_ = read_u32(data + NUM_DATA_PAGES_OFFSET);
 
-    // Sanity check: every row must fit inside the file.
-    if (num_rows_ > 0) {
-        std::size_t pages_needed = page_for_row(num_rows_ - 1) + 1;
-        if (pages_needed > length / PAGE_SIZE) {
-            throw std::runtime_error("Corrupt database file: header claims more rows than fit");
-        }
+    if (FIRST_DATA_PAGE + std::size_t{num_data_pages_} > length / PAGE_SIZE) {
+        throw std::runtime_error("Corrupt database file: header claims more pages than exist");
     }
 }
 
@@ -98,8 +71,8 @@ void Table::write_header() {
     PageGuard header = pool_.fetch_page(HEADER_PAGE);
     char* data = header.data();
     std::memcpy(data + MAGIC_OFFSET, MAGIC, sizeof(MAGIC));
-    std::memcpy(data + VERSION_OFFSET, &FORMAT_VERSION, sizeof(FORMAT_VERSION));
-    std::memcpy(data + NUM_ROWS_OFFSET, &num_rows_, sizeof(num_rows_));
+    write_u32(data + VERSION_OFFSET, FORMAT_VERSION);
+    write_u32(data + NUM_DATA_PAGES_OFFSET, num_data_pages_);
     header.mark_dirty();
 }
 
@@ -110,17 +83,85 @@ void Table::close() {
     closed_ = true;
 }
 
-void Table::insert_row(const Row& row) {
-    PageGuard page = pool_.fetch_page(page_for_row(num_rows_));
-    serialize_row(row, page.data() + offset_in_page(num_rows_));
+page_id_t Table::allocate_data_page() {
+    if (num_data_pages_ == UINT32_MAX - FIRST_DATA_PAGE) {
+        throw std::runtime_error("Table too large");
+    }
+    page_id_t page_id = FIRST_DATA_PAGE + num_data_pages_;
+    PageGuard page = pool_.fetch_page(page_id);
+    SlottedPage(page.data()).init();
     page.mark_dirty();
-    ++num_rows_;
+    ++num_data_pages_;
+    return page_id;
 }
 
-Row Table::read_row(uint64_t row_num) {
-    assert(row_num < num_rows_);
-    PageGuard page = pool_.fetch_page(page_for_row(row_num));
-    Row row;
-    deserialize_row(page.data() + offset_in_page(row_num), row);
-    return row;
+RID Table::insert_row(const Row& row) {
+    std::vector<char> bytes = serialize_row(row);
+    if (bytes.size() > SlottedPage::MAX_RECORD_SIZE) {
+        throw std::runtime_error("Row too large to fit in a page");
+    }
+
+    // Try the last page first. Simple, but it never revisits earlier pages
+    // that have space from deletes; a free space map would fix that.
+    if (num_data_pages_ > 0) {
+        page_id_t last = FIRST_DATA_PAGE + num_data_pages_ - 1;
+        PageGuard page = pool_.fetch_page(last);
+        if (auto slot = SlottedPage(page.data()).insert(bytes)) {
+            page.mark_dirty();
+            return RID{last, *slot};
+        }
+    }
+
+    page_id_t fresh = allocate_data_page();
+    PageGuard page = pool_.fetch_page(fresh);
+    auto slot = SlottedPage(page.data()).insert(bytes);
+    if (!slot) {
+        throw std::logic_error("Row did not fit in an empty page");  // can't happen
+    }
+    page.mark_dirty();
+    return RID{fresh, *slot};
+}
+
+std::optional<Row> Table::get_row(RID rid) {
+    if (rid.page_id < FIRST_DATA_PAGE || rid.page_id >= FIRST_DATA_PAGE + num_data_pages_) {
+        return std::nullopt;
+    }
+    PageGuard page = pool_.fetch_page(rid.page_id);
+    auto bytes = SlottedPage(page.data()).get(rid.slot);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    return deserialize_row(*bytes);
+}
+
+bool Table::delete_row(RID rid) {
+    if (rid.page_id < FIRST_DATA_PAGE || rid.page_id >= FIRST_DATA_PAGE + num_data_pages_) {
+        return false;
+    }
+    PageGuard page = pool_.fetch_page(rid.page_id);
+    if (!SlottedPage(page.data()).erase(rid.slot)) {
+        return false;
+    }
+    page.mark_dirty();
+    return true;
+}
+
+std::optional<std::pair<RID, Row>> TableScan::next() {
+    while (page_ < FIRST_DATA_PAGE + table_.num_data_pages_) {
+        // Re-fetch each call instead of holding a pin across calls, so an
+        // idle scan doesn't tie up a buffer pool frame.
+        PageGuard page = table_.pool_.fetch_page(page_);
+        SlottedPage slotted(page.data());
+
+        while (slot_ < slotted.num_slots()) {
+            slot_id_t slot = slot_++;
+            if (auto bytes = slotted.get(slot)) {
+                return std::pair{RID{page_, slot}, deserialize_row(*bytes)};
+            }
+            // deleted slot: skip
+        }
+        ++page_;
+        slot_ = 0;
+    }
+    return std::nullopt;
 }

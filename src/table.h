@@ -2,47 +2,32 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "buffer_pool.h"
 #include "disk_manager.h"
+#include "row.h"
+#include "slotted_page.h"
 
-// ---- Row: the hardcoded schema (id, username, email) ----
+// Record ID: the physical address of a row. Stays valid until the row is
+// deleted (compaction moves bytes but never renumbers slots).
+struct RID {
+    page_id_t page_id = 0;
+    slot_id_t slot = 0;
 
-constexpr std::size_t COLUMN_USERNAME_SIZE = 32;
-constexpr std::size_t COLUMN_EMAIL_SIZE = 255;
-
-struct Row {
-    uint32_t id = 0;
-    char username[COLUMN_USERNAME_SIZE + 1] = {};  // +1 for '\0'
-    char email[COLUMN_EMAIL_SIZE + 1] = {};
+    bool operator==(const RID&) const = default;
 };
 
-// On-disk/in-page layout of a row. We place each field at an explicit
-// offset instead of memcpy'ing the whole struct, because the compiler is
-// free to insert padding between struct fields.
-constexpr std::size_t ID_SIZE = sizeof(Row::id);
-constexpr std::size_t USERNAME_SIZE = sizeof(Row::username);
-constexpr std::size_t EMAIL_SIZE = sizeof(Row::email);
-
-constexpr std::size_t ID_OFFSET = 0;
-constexpr std::size_t USERNAME_OFFSET = ID_OFFSET + ID_SIZE;
-constexpr std::size_t EMAIL_OFFSET = USERNAME_OFFSET + USERNAME_SIZE;
-constexpr std::size_t ROW_SIZE = EMAIL_OFFSET + EMAIL_SIZE;
-
-void serialize_row(const Row& source, char* destination);
-void deserialize_row(const char* source, Row& destination);
-
-// ---- Table: rows packed into fixed-size pages, backed by a file ----
-
-constexpr std::size_t ROWS_PER_PAGE = PAGE_SIZE / ROW_SIZE;
 constexpr std::size_t DEFAULT_POOL_SIZE = 64;  // frames = 256 KiB of cache
 
+// A heap file: an unordered collection of rows stored in slotted pages.
+//
 // File format:
-//   page 0      header: magic, format version, row count
-//   page 1..N   rows, ROWS_PER_PAGE per page, in insertion order
-// Every page is a full PAGE_SIZE bytes, so the file length is always a
-// multiple of PAGE_SIZE.
+//   page 0      header: magic, format version, number of data pages
+//   page 1..N   slotted pages holding rows
+// Every page is a full PAGE_SIZE bytes.
 class Table {
 public:
     // Opens (or creates) the database file. Throws std::runtime_error.
@@ -57,19 +42,42 @@ public:
     // Throws std::runtime_error.
     void close();
 
-    uint64_t num_rows() const { return num_rows_; }
+    RID insert_row(const Row& row);
+    // nullopt if there's no live row at that RID.
+    std::optional<Row> get_row(RID rid);
+    // Returns false if there was no live row at that RID.
+    bool delete_row(RID rid);
 
-    void insert_row(const Row& row);
-    // Caller must ensure row_num < num_rows().
-    Row read_row(uint64_t row_num);
+    uint32_t num_data_pages() const { return num_data_pages_; }
 
 private:
+    friend class TableScan;
+
     void write_header();
+    page_id_t allocate_data_page();
 
     // Declaration order matters: members are destroyed in reverse, so the
     // pool (which references disk_) goes away before disk_ does.
     DiskManager disk_;
     BufferPool pool_;
-    uint64_t num_rows_ = 0;
+    uint32_t num_data_pages_ = 0;
     bool closed_ = false;
+};
+
+// Walks every live row in the table, page by page, slot by slot.
+// The first operator of the executor: SELECT is "scan and print".
+//
+// Deleting rows during a scan is fine (they become tombstones and the
+// scan skips them). Inserting during a scan may or may not show the new rows.
+class TableScan {
+public:
+    explicit TableScan(Table& table) : table_(table) {}
+
+    // Returns the next row and its RID, or nullopt when finished.
+    std::optional<std::pair<RID, Row>> next();
+
+private:
+    Table& table_;
+    page_id_t page_ = 1;  // FIRST_DATA_PAGE
+    slot_id_t slot_ = 0;
 };
