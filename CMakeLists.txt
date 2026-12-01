@@ -13,6 +13,9 @@ add_library(strawhat_core
     src/catalog.cpp
     src/database.cpp
     src/disk_manager.cpp
+    src/expression.cpp
+    src/lexer.cpp
+    src/parser.cpp
     src/slotted_page.cpp
     src/statement.cpp
     src/table_heap.cpp
@@ -38,3 +41,7 @@ add_test(NAME slotted_page_test COMMAND slotted_page_test)
 add_executable(catalog_test tests/catalog_test.cpp)
 target_link_libraries(catalog_test PRIVATE strawhat_core)
 add_test(NAME catalog_test COMMAND catalog_test)
+
+add_executable(parser_test tests/parser_test.cpp)
+target_link_libraries(parser_test PRIVATE strawhat_core)
+add_test(NAME parser_test COMMAND parser_test)

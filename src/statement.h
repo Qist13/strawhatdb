@@ -1,48 +1,21 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
-#include <variant>
 #include <vector>
 
+#include "ast.h"
 #include "database.h"
-#include "schema.h"
+#include "tuple.h"
 
-// Temporary command syntax, until the SQL parser (step 8) replaces it:
-//
-//   create table <name> <column>:<type> ...     types: int, text, bool
-//   insert <table> <value> ...
-//   select <table>
-//   delete <table> <column> <value>
-//
-// Values are whitespace-separated, so text can't contain spaces yet.
-// Names are case-insensitive (stored lowercase).
-
-struct CreateTableStmt {
-    std::string table;
-    Schema schema;
+// What a statement produced. The REPL decides how to print it; tests can
+// inspect it directly.
+struct ExecResult {
+    std::vector<std::string> column_names;  // SELECT only
+    std::vector<Tuple> rows;                // SELECT only
+    std::size_t rows_affected = 0;          // INSERT / DELETE
 };
 
-// Values stay as raw text here: we can't know their types until we look up
-// the table's schema at execution time.
-struct InsertStmt {
-    std::string table;
-    std::vector<std::string> values;
-};
-
-struct SelectStmt {
-    std::string table;
-};
-
-struct DeleteStmt {
-    std::string table;
-    std::string column;
-    std::string value;
-};
-
-using Statement = std::variant<CreateTableStmt, InsertStmt, SelectStmt, DeleteStmt>;
-
-// Phase 1: text -> Statement. Throws DbError on bad syntax.
-Statement parse_statement(const std::string& input);
-
-// Phase 2: run it. Prints results. Throws DbError on user errors.
-void execute_statement(const Statement& statement, Database& db);
+// Runs one parsed statement. Throws DbError on user errors (unknown table,
+// type mismatch, ...). Everything is checked before any row is written.
+ExecResult execute_statement(const Statement& statement, Database& db);

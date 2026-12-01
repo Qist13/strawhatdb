@@ -4,8 +4,13 @@
 #include <sstream>
 #include <string>
 
+#include <algorithm>
+#include <vector>
+
 #include "database.h"
 #include "error.h"
+#include "lexer.h"
+#include "parser.h"
 #include "statement.h"
 
 enum class MetaCommandResult {
@@ -56,6 +61,58 @@ MetaCommandResult handle_meta_command(const std::string& line, Database& db) {
     return MetaCommandResult::Unrecognized;
 }
 
+std::string plural(std::size_t n, const char* word) {
+    return std::to_string(n) + " " + word + (n == 1 ? "" : "s");
+}
+
+// Prints rows as an aligned table:
+//   id | name
+//   ---+------
+//   1  | alice
+void print_table(const ExecResult& result) {
+    const auto& names = result.column_names;
+    std::vector<std::vector<std::string>> cells;
+    std::vector<std::size_t> width(names.size());
+    for (std::size_t c = 0; c < names.size(); ++c) width[c] = names[c].size();
+    for (const Tuple& row : result.rows) {
+        auto& line = cells.emplace_back();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+            line.push_back(value_to_string(row[c]));
+            width[c] = std::max(width[c], line.back().size());
+        }
+    }
+
+    auto print_line = [&](const std::vector<std::string>& line) {
+        for (std::size_t c = 0; c < line.size(); ++c) {
+            if (c) std::cout << " | ";
+            std::cout << line[c];
+            if (c + 1 < line.size()) std::cout << std::string(width[c] - line[c].size(), ' ');
+        }
+        std::cout << '\n';
+    };
+
+    print_line(names);
+    for (std::size_t c = 0; c < width.size(); ++c) {
+        if (c) std::cout << "-+-";
+        std::cout << std::string(width[c], '-');
+    }
+    std::cout << '\n';
+    for (const auto& line : cells) print_line(line);
+    std::cout << '(' << plural(result.rows.size(), "row") << ")\n";
+}
+
+void print_result(const Statement& statement, const ExecResult& result) {
+    if (std::holds_alternative<SelectStmt>(statement)) {
+        print_table(result);
+    } else if (std::holds_alternative<CreateTableStmt>(statement)) {
+        std::cout << "Table created.\n";
+    } else if (std::holds_alternative<InsertStmt>(statement)) {
+        std::cout << "Inserted " << plural(result.rows_affected, "row") << ".\n";
+    } else {
+        std::cout << "Deleted " << plural(result.rows_affected, "row") << ".\n";
+    }
+}
+
 // Runs until .exit or end of input.
 void run_repl(Database& db) {
     std::string line;
@@ -90,8 +147,17 @@ void run_repl(Database& db) {
         // User errors are reported and the REPL continues. Anything else
         // (I/O failure, corruption) propagates to main and ends the program.
         try {
-            execute_statement(parse_statement(line), db);
-            std::cout << "Executed.\n";
+            // Parse the whole line first: a syntax error anywhere means
+            // none of its statements run.
+            for (const Statement& statement : parse_sql(line)) {
+                print_result(statement, execute_statement(statement, db));
+            }
+        } catch (const ParseError& e) {
+            // Point at the problem:   select * form users
+            //                                  ^
+            std::cout << "  " << line << '\n'
+                      << "  " << std::string(e.position(), ' ') << "^\n"
+                      << "Error: " << e.what() << '\n';
         } catch (const DbError& e) {
             std::cout << "Error: " << e.what() << '\n';
         }
