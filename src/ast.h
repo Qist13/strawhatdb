@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -10,8 +11,8 @@
 #include "value.h"
 
 // The abstract syntax tree: what the parser produces. It records what the
-// user wrote, not whether it makes sense. Checking names and types against
-// the catalog happens later (see expression.h).
+// user wrote, not whether it makes sense. Names and types are checked
+// later, by the binder (expression.h) and planner (planner.h).
 
 // ---- Expressions ----
 
@@ -30,7 +31,9 @@ struct LiteralExpr {
     Value value;
 };
 
+// `name` or `table.name`
 struct ColumnRefExpr {
+    std::string table;  // empty if unqualified
     std::string name;
 };
 
@@ -70,11 +73,40 @@ struct InsertStmt {
     std::vector<std::vector<ExprPtr>> rows;
 };
 
-// SELECT * | expr, ... FROM users [WHERE expr]
+// `users` or `users AS u` or `users u`
+struct TableRef {
+    std::string name;
+    std::string alias;  // the name the query uses; same as `name` if none given
+};
+
+// JOIN posts p ON u.id = p.user_id    (or `, posts p` with no ON)
+struct JoinClause {
+    TableRef table;
+    ExprPtr on;  // null = cross join (every pair of rows)
+};
+
+// expr [AS alias]
+struct SelectItem {
+    ExprPtr expr;
+    std::string alias;  // empty if none
+};
+
+struct OrderItem {
+    ExprPtr expr;
+    bool descending = false;
+};
+
+// SELECT * | item, ...
+// FROM t [JOIN t2 ON ...]...
+// [WHERE expr] [ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 struct SelectStmt {
-    std::vector<ExprPtr> items;  // empty = *
-    std::string table;
-    ExprPtr where;               // null = no WHERE
+    std::vector<SelectItem> items;  // empty = *
+    TableRef from;
+    std::vector<JoinClause> joins;
+    ExprPtr where;                  // null = no WHERE
+    std::vector<OrderItem> order_by;
+    std::optional<uint64_t> limit;
+    uint64_t offset = 0;
 };
 
 // DELETE FROM users [WHERE expr]
@@ -83,4 +115,9 @@ struct DeleteStmt {
     ExprPtr where;  // null = delete every row
 };
 
-using Statement = std::variant<CreateTableStmt, InsertStmt, SelectStmt, DeleteStmt>;
+// EXPLAIN SELECT ...: show the plan instead of running it.
+struct ExplainStmt {
+    SelectStmt select;
+};
+
+using Statement = std::variant<CreateTableStmt, InsertStmt, SelectStmt, DeleteStmt, ExplainStmt>;

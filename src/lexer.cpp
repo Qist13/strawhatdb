@@ -1,7 +1,7 @@
 #include "lexer.h"
 
 #include <algorithm>
-#include <array>
+#include <iterator>
 #include <cctype>
 #include <string_view>
 
@@ -10,13 +10,15 @@ namespace {
 // Reserved words: these can't be used as table or column names.
 // (Type names like INT/TEXT aren't reserved; the parser reads them as
 // identifiers where a type is expected.)
-constexpr std::array<std::string_view, 14> KEYWORDS = {
-    "AND",    "CREATE", "DELETE", "FALSE", "FROM",  "INSERT", "INTO",
-    "NOT",    "OR",     "SELECT", "TABLE", "TRUE",  "VALUES", "WHERE",
+constexpr std::string_view KEYWORDS[] = {
+    "AND",    "AS",    "ASC",    "BY",     "CREATE", "DELETE", "DESC",
+    "EXPLAIN", "FALSE", "FROM",  "INNER",  "INSERT", "INTO",   "JOIN",
+    "LIMIT",  "NOT",   "OFFSET", "ON",     "OR",     "ORDER",  "SELECT",
+    "TABLE",  "TRUE",  "VALUES", "WHERE",
 };
 
 bool is_keyword(const std::string& upper) {
-    return std::find(KEYWORDS.begin(), KEYWORDS.end(), upper) != KEYWORDS.end();
+    return std::find(std::begin(KEYWORDS), std::end(KEYWORDS), upper) != std::end(KEYWORDS);
 }
 
 bool is_ident_start(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; }
@@ -113,7 +115,7 @@ std::vector<Token> tokenize(const std::string& input) {
             }
         }
 
-        if (std::string_view("(),;*=<>+-/%").find(c) != std::string_view::npos) {
+        if (std::string_view("(),;.*=<>+-/%").find(c) != std::string_view::npos) {
             tokens.push_back({TokenType::Symbol, std::string(1, c), start});
             ++i;
             continue;

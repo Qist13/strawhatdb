@@ -7,12 +7,20 @@
 // the rules below it. The grammar:
 //
 //   script      := [statement] (';' [statement])* END
-//   statement   := create | insert | select | delete
+//   statement   := create | insert | select | delete | EXPLAIN select
 //   create      := CREATE TABLE ident '(' ident type (',' ident type)* ')'
 //   insert      := INSERT INTO ident ['(' ident (',' ident)* ')']
 //                  VALUES row (',' row)*
 //   row         := '(' expr (',' expr)* ')'
-//   select      := SELECT ('*' | expr (',' expr)*) FROM ident [WHERE expr]
+//   select      := SELECT ('*' | item (',' item)*)
+//                  FROM table_ref (join)*
+//                  [WHERE expr]
+//                  [ORDER BY order (',' order)*]
+//                  [LIMIT INTEGER [OFFSET INTEGER]]
+//   item        := expr [[AS] ident]
+//   table_ref   := ident [[AS] ident]
+//   join        := [INNER] JOIN table_ref ON expr  |  ',' table_ref
+//   order       := expr [ASC | DESC]
 //   delete      := DELETE FROM ident [WHERE expr]
 //
 // Expressions, lowest precedence first. Each level handles one group of
@@ -27,7 +35,8 @@
 //   additive    := mult (('+' | '-') mult)*
 //   mult        := unary (('*' | '/' | '%') unary)*
 //   unary       := '-' unary | primary
-//   primary     := INTEGER | STRING | TRUE | FALSE | ident | '(' expr ')'
+//   primary     := INTEGER | STRING | TRUE | FALSE | ident ['.' ident]
+//                | '(' expr ')'
 
 namespace {
 
@@ -104,7 +113,11 @@ private:
         if (is_keyword("INSERT")) return parse_insert();
         if (is_keyword("SELECT")) return parse_select();
         if (is_keyword("DELETE")) return parse_delete();
-        error("CREATE, INSERT, SELECT or DELETE");
+        if (accept_keyword("EXPLAIN")) {
+            if (!is_keyword("SELECT")) error("SELECT after EXPLAIN");
+            return ExplainStmt{parse_select_stmt()};
+        }
+        error("CREATE, INSERT, SELECT, DELETE or EXPLAIN");
     }
 
     Statement parse_create() {
@@ -156,20 +169,89 @@ private:
         return stmt;
     }
 
-    Statement parse_select() {
+    Statement parse_select() { return parse_select_stmt(); }
+
+    SelectStmt parse_select_stmt() {
         expect_keyword("SELECT");
         SelectStmt stmt;
         if (!accept_symbol("*")) {
             do {
-                stmt.items.push_back(parse_expr());
+                SelectItem item;
+                item.expr = parse_expr();
+                item.alias = parse_optional_alias();
+                stmt.items.push_back(std::move(item));
             } while (accept_symbol(","));
         }
+
         expect_keyword("FROM");
-        stmt.table = expect_identifier("table name");
+        stmt.from = parse_table_ref();
+        while (true) {
+            if (accept_symbol(",")) {
+                stmt.joins.push_back(JoinClause{parse_table_ref(), nullptr});
+            } else if (is_keyword("JOIN") || is_keyword("INNER")) {
+                accept_keyword("INNER");
+                expect_keyword("JOIN");
+                JoinClause join;
+                join.table = parse_table_ref();
+                expect_keyword("ON");
+                join.on = parse_expr();
+                stmt.joins.push_back(std::move(join));
+            } else {
+                break;
+            }
+        }
+
         if (accept_keyword("WHERE")) {
             stmt.where = parse_expr();
         }
+        if (accept_keyword("ORDER")) {
+            expect_keyword("BY");
+            do {
+                OrderItem item;
+                item.expr = parse_expr();
+                if (accept_keyword("DESC")) {
+                    item.descending = true;
+                } else {
+                    accept_keyword("ASC");
+                }
+                stmt.order_by.push_back(std::move(item));
+            } while (accept_symbol(","));
+        }
+        if (accept_keyword("LIMIT")) {
+            stmt.limit = parse_count("LIMIT");
+            if (accept_keyword("OFFSET")) {
+                stmt.offset = parse_count("OFFSET");
+            }
+        }
         return stmt;
+    }
+
+    // [AS] alias. Without AS, any identifier here is an alias; keywords
+    // like FROM or WHERE aren't identifiers, so they end the item.
+    std::string parse_optional_alias() {
+        if (accept_keyword("AS")) return expect_identifier("alias");
+        if (peek().type == TokenType::Identifier) return advance().text;
+        return "";
+    }
+
+    TableRef parse_table_ref() {
+        TableRef ref;
+        ref.name = expect_identifier("table name");
+        ref.alias = parse_optional_alias();
+        if (ref.alias.empty()) ref.alias = ref.name;
+        return ref;
+    }
+
+    uint64_t parse_count(const char* clause) {
+        if (peek().type != TokenType::Integer) error(std::string("a number after ") + clause);
+        const Token& token = advance();
+        uint64_t value = 0;
+        auto [ptr, ec] =
+            std::from_chars(token.text.data(), token.text.data() + token.text.size(), value);
+        if (ec != std::errc() || ptr != token.text.data() + token.text.size()) {
+            throw ParseError(std::string(clause) + " value out of range", token.position);
+        }
+        return value;
     }
 
     Statement parse_delete() {
@@ -288,9 +370,15 @@ private:
             case TokenType::String:
                 advance();
                 return make_literal(token.text);
-            case TokenType::Identifier:
+            case TokenType::Identifier: {
                 advance();
-                return std::make_unique<Expr>(Expr{ColumnRefExpr{token.text}});
+                ColumnRefExpr ref{"", token.text};
+                if (accept_symbol(".")) {  // table.column
+                    ref.table = token.text;
+                    ref.name = expect_identifier("column name");
+                }
+                return std::make_unique<Expr>(Expr{std::move(ref)});
+            }
             case TokenType::Keyword:
                 if (accept_keyword("TRUE")) return make_literal(true);
                 if (accept_keyword("FALSE")) return make_literal(false);
@@ -361,7 +449,9 @@ struct ExprPrinter {
         }
         return value_to_string(e.value);
     }
-    std::string operator()(const ColumnRefExpr& e) const { return e.name; }
+    std::string operator()(const ColumnRefExpr& e) const {
+        return e.table.empty() ? e.name : e.table + "." + e.name;
+    }
     std::string operator()(const UnaryExpr& e) const {
         return std::string(e.op == UnaryOp::Not ? "(NOT " : "(-") + to_string(*e.operand) + ")";
     }

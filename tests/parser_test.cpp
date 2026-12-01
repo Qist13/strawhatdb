@@ -44,8 +44,7 @@ std::string parsed(const std::string& expr) { return to_string(*parse_expression
 
 Value eval(const std::string& expr) {
     ExprPtr e = parse_expression(expr);
-    check_expression(*e, nullptr);
-    return evaluate(*e, nullptr, nullptr);
+    return evaluate(*bind_expression(*e, nullptr), nullptr);
 }
 
 // ---- Lexer ----
@@ -94,7 +93,7 @@ void test_statements() {
             std::vector<Column>{{"id", ColumnType::Int}, {"name", ColumnType::Text},
                                 {"ok", ColumnType::Bool}}));
     auto& sel = std::get<SelectStmt>(stmts[1]);
-    assert(sel.items.empty() && sel.table == "t" && !sel.where);
+    assert(sel.items.empty() && sel.from.name == "t" && sel.from.alias == "t" && !sel.where);
 
     auto ins = parse_sql("insert into t (name, id) values ('a', 1), ('b', 2)");
     auto& insert = std::get<InsertStmt>(ins[0]);

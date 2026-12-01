@@ -1,0 +1,168 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "catalog.h"
+#include "expression.h"
+#include "table_heap.h"
+#include "tuple.h"
+
+// The executor, in the iterator ("Volcano") model.
+//
+// Every operator has the same interface:
+//   open()  start (or restart) producing rows
+//   next()  return the next row, or nullopt when done
+//
+// Operators form a tree. Each one pulls rows from its children by calling
+// their next(), does its job, and hands rows up to its parent. The root's
+// next() is called by whoever wants results. For example:
+//
+//   SELECT name FROM users WHERE id > 1 LIMIT 2
+//
+//   Limit 2              <- asks Projection for rows until it has 2
+//     Projection name    <- asks Filter for a row, keeps only `name`
+//       Filter id > 1    <- asks SeqScan for rows until one matches
+//         SeqScan users  <- reads rows from the table heap
+//
+// Rows flow up one at a time, so most operators use almost no memory, and
+// LIMIT stops the scan early. Sort is the exception: it must see every row
+// before it can return the first one (a "pipeline breaker").
+
+struct Row {
+    Tuple values;
+    // Where the row is stored. Only set for rows that come straight from a
+    // table (through SeqScan and Filter); DELETE uses it.
+    std::optional<RID> rid;
+};
+
+class Operator {
+public:
+    virtual ~Operator() = default;
+
+    virtual void open() = 0;
+    virtual std::optional<Row> next() = 0;
+
+    // The columns of the rows this operator produces.
+    const Scope& output() const { return output_; }
+
+    // One line for EXPLAIN, e.g. "Filter (id > 1)".
+    virtual std::string describe() const = 0;
+    virtual std::vector<const Operator*> children() const { return {}; }
+
+protected:
+    Scope output_;
+};
+
+using OperatorPtr = std::unique_ptr<Operator>;
+
+// Reads every live row of a table.
+class SeqScanOp : public Operator {
+public:
+    SeqScanOp(TableInfo& table, const std::string& alias);
+    void open() override;
+    std::optional<Row> next() override;
+    std::string describe() const override;
+
+private:
+    TableInfo& table_;
+    std::string alias_;
+    std::optional<TableScan> scan_;
+};
+
+// Passes on only the rows where the predicate is true.
+class FilterOp : public Operator {
+public:
+    FilterOp(OperatorPtr child, BoundExprPtr predicate, std::string text);
+    void open() override { child_->open(); }
+    std::optional<Row> next() override;
+    std::string describe() const override { return "Filter " + text_; }
+    std::vector<const Operator*> children() const override { return {child_.get()}; }
+
+private:
+    OperatorPtr child_;
+    BoundExprPtr predicate_;
+    std::string text_;
+};
+
+// Computes the output columns (the SELECT list) for each row.
+class ProjectionOp : public Operator {
+public:
+    ProjectionOp(OperatorPtr child, std::vector<BoundExprPtr> exprs, Scope output,
+                 std::string text);
+    void open() override { child_->open(); }
+    std::optional<Row> next() override;
+    std::string describe() const override { return "Projection " + text_; }
+    std::vector<const Operator*> children() const override { return {child_.get()}; }
+
+private:
+    OperatorPtr child_;
+    std::vector<BoundExprPtr> exprs_;
+    std::string text_;
+};
+
+// For each row of the left (outer) input, rescans the whole right (inner)
+// input and emits every combined row where the condition holds. O(n * m),
+// simple, and works for any condition. (A hash join is faster for `=`.)
+class NestedLoopJoinOp : public Operator {
+public:
+    // predicate may be null: cross join.
+    NestedLoopJoinOp(OperatorPtr left, OperatorPtr right, BoundExprPtr predicate,
+                     std::string text);
+    void open() override;
+    std::optional<Row> next() override;
+    std::string describe() const override;
+    std::vector<const Operator*> children() const override { return {left_.get(), right_.get()}; }
+
+private:
+    OperatorPtr left_;
+    OperatorPtr right_;
+    BoundExprPtr predicate_;
+    std::string text_;
+    std::optional<Row> current_left_;
+};
+
+struct SortKey {
+    BoundExprPtr expr;
+    bool descending = false;
+};
+
+// Reads all of its input, sorts it, then returns rows in order.
+class SortOp : public Operator {
+public:
+    SortOp(OperatorPtr child, std::vector<SortKey> keys, std::string text);
+    void open() override;
+    std::optional<Row> next() override;
+    std::string describe() const override { return "Sort " + text_; }
+    std::vector<const Operator*> children() const override { return {child_.get()}; }
+
+private:
+    OperatorPtr child_;
+    std::vector<SortKey> keys_;
+    std::string text_;
+    std::vector<Row> rows_;
+    std::size_t pos_ = 0;
+};
+
+// Skips `offset` rows, then returns at most `limit` rows.
+class LimitOp : public Operator {
+public:
+    LimitOp(OperatorPtr child, std::optional<uint64_t> limit, uint64_t offset);
+    void open() override;
+    std::optional<Row> next() override;
+    std::string describe() const override;
+    std::vector<const Operator*> children() const override { return {child_.get()}; }
+
+private:
+    OperatorPtr child_;
+    std::optional<uint64_t> limit_;
+    uint64_t offset_;
+    uint64_t skipped_ = 0;
+    uint64_t emitted_ = 0;
+};
+
+// The plan as an indented tree, one operator per line.
+std::vector<std::string> explain(const Operator& root);

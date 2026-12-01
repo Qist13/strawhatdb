@@ -1,0 +1,184 @@
+#include "operators.h"
+
+#include <algorithm>
+
+// ---- SeqScan ----
+
+SeqScanOp::SeqScanOp(TableInfo& table, const std::string& alias) : table_(table), alias_(alias) {
+    for (const Column& column : table.schema.columns) {
+        output_.push_back({alias, column.name, column.type});
+    }
+}
+
+void SeqScanOp::open() { scan_.emplace(*table_.heap); }  // fresh scan from the start
+
+std::optional<Row> SeqScanOp::next() {
+    auto entry = scan_->next();
+    if (!entry) return std::nullopt;
+    return Row{deserialize_tuple(table_.schema, entry->second), entry->first};
+}
+
+std::string SeqScanOp::describe() const {
+    return "SeqScan " + table_.name + (alias_ != table_.name ? " AS " + alias_ : "");
+}
+
+// ---- Filter ----
+
+FilterOp::FilterOp(OperatorPtr child, BoundExprPtr predicate, std::string text)
+    : child_(std::move(child)), predicate_(std::move(predicate)), text_(std::move(text)) {
+    output_ = child_->output();
+}
+
+std::optional<Row> FilterOp::next() {
+    while (auto row = child_->next()) {
+        if (std::get<bool>(evaluate(*predicate_, &row->values))) {
+            return row;
+        }
+    }
+    return std::nullopt;
+}
+
+// ---- Projection ----
+
+ProjectionOp::ProjectionOp(OperatorPtr child, std::vector<BoundExprPtr> exprs, Scope output,
+                           std::string text)
+    : child_(std::move(child)), exprs_(std::move(exprs)), text_(std::move(text)) {
+    output_ = std::move(output);
+}
+
+std::optional<Row> ProjectionOp::next() {
+    auto row = child_->next();
+    if (!row) return std::nullopt;
+    Tuple out;
+    out.reserve(exprs_.size());
+    for (const auto& expr : exprs_) {
+        out.push_back(evaluate(*expr, &row->values));
+    }
+    return Row{std::move(out), std::nullopt};  // computed rows have no RID
+}
+
+// ---- NestedLoopJoin ----
+
+NestedLoopJoinOp::NestedLoopJoinOp(OperatorPtr left, OperatorPtr right, BoundExprPtr predicate,
+                                   std::string text)
+    : left_(std::move(left)),
+      right_(std::move(right)),
+      predicate_(std::move(predicate)),
+      text_(std::move(text)) {
+    // Output: left's columns followed by right's.
+    output_ = left_->output();
+    output_.insert(output_.end(), right_->output().begin(), right_->output().end());
+}
+
+void NestedLoopJoinOp::open() {
+    left_->open();
+    current_left_.reset();
+}
+
+std::optional<Row> NestedLoopJoinOp::next() {
+    while (true) {
+        if (!current_left_) {
+            current_left_ = left_->next();
+            if (!current_left_) return std::nullopt;  // outer input exhausted
+            right_->open();                           // rescan inner for this outer row
+        }
+        while (auto right = right_->next()) {
+            Tuple combined = current_left_->values;
+            combined.insert(combined.end(), right->values.begin(), right->values.end());
+            if (!predicate_ || std::get<bool>(evaluate(*predicate_, &combined))) {
+                return Row{std::move(combined), std::nullopt};
+            }
+        }
+        current_left_.reset();  // inner exhausted: move to the next outer row
+    }
+}
+
+std::string NestedLoopJoinOp::describe() const {
+    return predicate_ ? "NestedLoopJoin ON " + text_ : "NestedLoopJoin (cross)";
+}
+
+// ---- Sort ----
+
+SortOp::SortOp(OperatorPtr child, std::vector<SortKey> keys, std::string text)
+    : child_(std::move(child)), keys_(std::move(keys)), text_(std::move(text)) {
+    output_ = child_->output();
+}
+
+void SortOp::open() {
+    child_->open();
+
+    // Evaluate each row's sort keys once, not on every comparison.
+    std::vector<std::pair<Tuple, Row>> keyed;
+    while (auto row = child_->next()) {
+        Tuple key;
+        for (const SortKey& k : keys_) key.push_back(evaluate(*k.expr, &row->values));
+        keyed.emplace_back(std::move(key), std::move(*row));
+    }
+
+    // stable_sort: rows with equal keys keep their input order.
+    std::stable_sort(keyed.begin(), keyed.end(), [this](const auto& a, const auto& b) {
+        for (std::size_t i = 0; i < keys_.size(); ++i) {
+            if (a.first[i] == b.first[i]) continue;
+            bool less = a.first[i] < b.first[i];
+            return keys_[i].descending ? !less : less;
+        }
+        return false;
+    });
+
+    rows_.clear();
+    for (auto& [key, row] : keyed) rows_.push_back(std::move(row));
+    pos_ = 0;
+}
+
+std::optional<Row> SortOp::next() {
+    if (pos_ >= rows_.size()) return std::nullopt;
+    return std::move(rows_[pos_++]);
+}
+
+// ---- Limit ----
+
+LimitOp::LimitOp(OperatorPtr child, std::optional<uint64_t> limit, uint64_t offset)
+    : child_(std::move(child)), limit_(limit), offset_(offset) {
+    output_ = child_->output();
+}
+
+void LimitOp::open() {
+    child_->open();
+    skipped_ = 0;
+    emitted_ = 0;
+}
+
+std::optional<Row> LimitOp::next() {
+    // Checked first, so once the limit is reached the child isn't asked
+    // for more rows: the scan below simply stops.
+    if (limit_ && emitted_ >= *limit_) return std::nullopt;
+    while (skipped_ < offset_) {
+        if (!child_->next()) return std::nullopt;
+        ++skipped_;
+    }
+    auto row = child_->next();
+    if (row) ++emitted_;
+    return row;
+}
+
+std::string LimitOp::describe() const {
+    std::string s = "Limit";
+    if (limit_) s += " " + std::to_string(*limit_);
+    if (offset_) s += " OFFSET " + std::to_string(offset_);
+    return s;
+}
+
+// ---- EXPLAIN ----
+
+namespace {
+void explain_into(const Operator& op, int depth, std::vector<std::string>& out) {
+    out.push_back(std::string(depth * 2, ' ') + op.describe());
+    for (const Operator* child : op.children()) explain_into(*child, depth + 1, out);
+}
+}  // namespace
+
+std::vector<std::string> explain(const Operator& root) {
+    std::vector<std::string> lines;
+    explain_into(root, 0, lines);
+    return lines;
+}

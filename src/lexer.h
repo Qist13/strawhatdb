@@ -23,7 +23,7 @@ enum class TokenType {
     Identifier,  // table/column names (text is lowercase)
     Integer,     // 123 (text is the digits)
     String,      // 'it''s' (text is the contents, quotes removed: it's)
-    Symbol,      // ( ) , ; * = != <> < <= > >= + - / %
+    Symbol,      // ( ) , ; . * = != <> < <= > >= + - / %
     End,         // end of input
 };
 

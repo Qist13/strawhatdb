@@ -4,31 +4,15 @@
 
 #include "error.h"
 #include "expression.h"
+#include "operators.h"
+#include "planner.h"
 
 namespace {
-
-TableInfo& lookup(Database& db, const std::string& name) {
-    TableInfo* table = db.catalog().find_table(name);
-    if (!table) {
-        throw DbError("No such table: " + name);
-    }
-    return *table;
-}
 
 void require_writable(const TableInfo& table) {
     if (table.is_system) {
         throw DbError("Table " + table.name + " is read-only");
     }
-}
-
-void check_predicate(const Expr* where, const Schema& schema) {
-    if (where && check_expression(*where, &schema) != ColumnType::Bool) {
-        throw DbError("WHERE condition must be a bool");
-    }
-}
-
-bool matches(const Expr* where, const Schema& schema, const Tuple& row) {
-    return !where || std::get<bool>(evaluate(*where, &schema, &row));
 }
 
 // One overload per statement kind; std::visit picks the right one.
@@ -41,7 +25,7 @@ struct Executor {
     }
 
     ExecResult operator()(const InsertStmt& stmt) {
-        TableInfo& table = lookup(db, stmt.table);
+        TableInfo& table = lookup_table(db.catalog(), stmt.table);
         require_writable(table);
         const Schema& schema = table.schema;
         const std::size_t n = schema.columns.size();
@@ -77,12 +61,12 @@ struct Executor {
             Tuple tuple(n);
             for (std::size_t i = 0; i < n; ++i) {
                 const Column& column = schema.columns[target[i]];
-                ColumnType type = check_expression(*values[i], nullptr);
-                if (type != column.type) {
+                BoundExprPtr value = bind_expression(*values[i], nullptr);
+                if (value->type != column.type) {
                     throw DbError("Column " + column.name + " is " + type_name(column.type) +
-                                  ", got " + type_name(type));
+                                  ", got " + type_name(value->type));
                 }
-                tuple[target[i]] = evaluate(*values[i], nullptr, nullptr);
+                tuple[target[i]] = evaluate(*value, nullptr);
             }
             encoded.push_back(serialize_tuple(schema, tuple));
             if (encoded.back().size() > SlottedPage::MAX_RECORD_SIZE) {
@@ -97,53 +81,48 @@ struct Executor {
     }
 
     ExecResult operator()(const SelectStmt& stmt) {
-        TableInfo& table = lookup(db, stmt.table);
-        const Schema& schema = table.schema;
-
-        check_predicate(stmt.where.get(), schema);
+        Plan plan = plan_select(stmt, db.catalog());
         ExecResult result;
-        if (stmt.items.empty()) {
-            for (const Column& c : schema.columns) result.column_names.push_back(c.name);
-        } else {
-            for (const ExprPtr& item : stmt.items) {
-                check_expression(*item, &schema);
-                result.column_names.push_back(to_string(*item));
-            }
-        }
-
-        // Scan -> filter -> project. Step 9 turns each of these into its
-        // own operator.
-        TableScan scan(*table.heap);
-        while (auto entry = scan.next()) {
-            Tuple row = deserialize_tuple(schema, entry->second);
-            if (!matches(stmt.where.get(), schema, row)) continue;
-
-            if (stmt.items.empty()) {
-                result.rows.push_back(std::move(row));
-            } else {
-                Tuple projected;
-                for (const ExprPtr& item : stmt.items) {
-                    projected.push_back(evaluate(*item, &schema, &row));
-                }
-                result.rows.push_back(std::move(projected));
-            }
+        result.column_names = std::move(plan.column_names);
+        plan.root->open();
+        while (auto row = plan.root->next()) {
+            result.rows.push_back(std::move(row->values));
         }
         return result;
     }
 
-    ExecResult operator()(const DeleteStmt& stmt) {
-        TableInfo& table = lookup(db, stmt.table);
-        require_writable(table);
-        check_predicate(stmt.where.get(), table.schema);
+    ExecResult operator()(const ExplainStmt& stmt) {
+        Plan plan = plan_select(stmt.select, db.catalog());
+        ExecResult result;
+        result.column_names = {"plan"};
+        for (std::string& line : explain(*plan.root)) {
+            result.rows.push_back(Tuple{std::move(line)});
+        }
+        return result;
+    }
 
-        std::size_t deleted = 0;
-        TableScan scan(*table.heap);
-        while (auto entry = scan.next()) {
-            Tuple row = deserialize_tuple(table.schema, entry->second);
-            if (matches(stmt.where.get(), table.schema, row)) {
-                table.heap->erase(entry->first);
-                ++deleted;
+    // DELETE is a scan (+ filter) whose rows get erased by RID.
+    ExecResult operator()(const DeleteStmt& stmt) {
+        TableInfo& table = lookup_table(db.catalog(), stmt.table);
+        require_writable(table);
+
+        OperatorPtr source = std::make_unique<SeqScanOp>(table, table.name);
+        if (stmt.where) {
+            BoundExprPtr predicate = bind_expression(*stmt.where, &source->output());
+            if (predicate->type != ColumnType::Bool) {
+                throw DbError("WHERE condition must be a bool");
             }
+            source = std::make_unique<FilterOp>(std::move(source), std::move(predicate),
+                                                to_string(*stmt.where));
+        }
+
+        // Erasing while scanning is safe: erase leaves a tombstone and
+        // never moves other rows.
+        std::size_t deleted = 0;
+        source->open();
+        while (auto row = source->next()) {
+            table.heap->erase(*row->rid);
+            ++deleted;
         }
         return ExecResult{{}, {}, deleted};
     }

@@ -15,7 +15,9 @@ add_library(strawhat_core
     src/disk_manager.cpp
     src/expression.cpp
     src/lexer.cpp
+    src/operators.cpp
     src/parser.cpp
+    src/planner.cpp
     src/slotted_page.cpp
     src/statement.cpp
     src/table_heap.cpp
@@ -45,3 +47,7 @@ add_test(NAME catalog_test COMMAND catalog_test)
 add_executable(parser_test tests/parser_test.cpp)
 target_link_libraries(parser_test PRIVATE strawhat_core)
 add_test(NAME parser_test COMMAND parser_test)
+
+add_executable(executor_test tests/executor_test.cpp)
+target_link_libraries(executor_test PRIVATE strawhat_core)
+add_test(NAME executor_test COMMAND executor_test)

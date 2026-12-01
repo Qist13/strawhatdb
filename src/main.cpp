@@ -104,6 +104,8 @@ void print_table(const ExecResult& result) {
 void print_result(const Statement& statement, const ExecResult& result) {
     if (std::holds_alternative<SelectStmt>(statement)) {
         print_table(result);
+    } else if (std::holds_alternative<ExplainStmt>(statement)) {
+        for (const Tuple& line : result.rows) std::cout << value_to_string(line[0]) << '\n';
     } else if (std::holds_alternative<CreateTableStmt>(statement)) {
         std::cout << "Table created.\n";
     } else if (std::holds_alternative<InsertStmt>(statement)) {
