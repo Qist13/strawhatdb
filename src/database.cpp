@@ -10,13 +10,15 @@ namespace {
 
 // ---- Header page layout (page 0) ----
 constexpr char MAGIC[8] = {'S', 'T', 'R', 'A', 'W', 'H', 'A', 'T'};
-constexpr uint32_t FORMAT_VERSION = 3;  // v3: multiple tables + catalog
+constexpr uint32_t FORMAT_VERSION = 4;  // v4: indexes
+constexpr uint32_t V3_NO_INDEXES = 3;   // v3 files are upgraded on open
 
 constexpr std::size_t MAGIC_OFFSET = 0;
 constexpr std::size_t VERSION_OFFSET = 8;
 constexpr std::size_t NUM_PAGES_OFFSET = 12;
 constexpr std::size_t TABLES_PAGE_OFFSET = 16;
 constexpr std::size_t COLUMNS_PAGE_OFFSET = 20;
+constexpr std::size_t INDEXES_PAGE_OFFSET = 24;
 
 constexpr page_id_t HEADER_PAGE = 0;
 
@@ -43,7 +45,7 @@ Database::Database(const std::string& filename, std::size_t pool_size)
             throw std::runtime_error("Not a strawhatdb file (bad magic number)");
         }
         uint32_t version = read_u32(data + VERSION_OFFSET);
-        if (version != FORMAT_VERSION) {
+        if (version != FORMAT_VERSION && version != V3_NO_INDEXES) {
             throw std::runtime_error("Unsupported file format version " + std::to_string(version) +
                                      " (expected " + std::to_string(FORMAT_VERSION) + ")");
         }
@@ -54,6 +56,14 @@ Database::Database(const std::string& filename, std::size_t pool_size)
         allocator_ = std::make_unique<PageAllocator>(num_pages);
         system_pages_.tables = read_u32(data + TABLES_PAGE_OFFSET);
         system_pages_.columns = read_u32(data + COLUMNS_PAGE_OFFSET);
+        system_pages_.indexes = read_u32(data + INDEXES_PAGE_OFFSET);
+        header.release();  // `data` is invalid from here on
+
+        if (version == V3_NO_INDEXES) {
+            // Upgrade in place: add the (empty) __indexes table.
+            system_pages_.indexes = Catalog::create_indexes_table(pool_, *allocator_);
+            write_header();
+        }
     }
 
     catalog_ = std::make_unique<Catalog>(pool_, *allocator_, system_pages_);
@@ -79,6 +89,7 @@ void Database::write_header() {
     write_u32(data + NUM_PAGES_OFFSET, allocator_->num_pages());
     write_u32(data + TABLES_PAGE_OFFSET, system_pages_.tables);
     write_u32(data + COLUMNS_PAGE_OFFSET, system_pages_.columns);
+    write_u32(data + INDEXES_PAGE_OFFSET, system_pages_.indexes);
     header.mark_dirty();
 }
 

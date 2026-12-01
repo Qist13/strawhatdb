@@ -7,8 +7,9 @@
 // the rules below it. The grammar:
 //
 //   script      := [statement] (';' [statement])* END
-//   statement   := create | insert | select | delete | EXPLAIN select
+//   statement   := create | index | insert | select | delete | EXPLAIN select
 //   create      := CREATE TABLE ident '(' ident type (',' ident type)* ')'
+//   index       := CREATE INDEX ident ON ident '(' ident ')'
 //   insert      := INSERT INTO ident ['(' ident (',' ident)* ')']
 //                  VALUES row (',' row)*
 //   row         := '(' expr (',' expr)* ')'
@@ -122,7 +123,8 @@ private:
 
     Statement parse_create() {
         expect_keyword("CREATE");
-        expect_keyword("TABLE");
+        if (accept_keyword("INDEX")) return parse_create_index();
+        if (!accept_keyword("TABLE")) error("TABLE or INDEX");
         CreateTableStmt stmt;
         stmt.table = expect_identifier("table name");
         expect_symbol("(");
@@ -139,6 +141,20 @@ private:
             column.type = *type;
             stmt.schema.columns.push_back(std::move(column));
         } while (accept_symbol(","));
+        expect_symbol(")");
+        return stmt;
+    }
+
+    Statement parse_create_index() {
+        CreateIndexStmt stmt;
+        stmt.index = expect_identifier("index name");
+        expect_keyword("ON");
+        stmt.table = expect_identifier("table name");
+        expect_symbol("(");
+        stmt.column = expect_identifier("column name");
+        if (is_symbol(",")) {
+            throw ParseError("Only single-column indexes are supported", peek().position);
+        }
         expect_symbol(")");
         return stmt;
     }

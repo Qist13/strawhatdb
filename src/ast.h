@@ -66,6 +66,13 @@ struct CreateTableStmt {
     Schema schema;
 };
 
+// CREATE INDEX users_id ON users (id)
+struct CreateIndexStmt {
+    std::string index;
+    std::string table;
+    std::string column;
+};
+
 // INSERT INTO users [(id, name)] VALUES (1, 'a'), (2, 'b')
 struct InsertStmt {
     std::string table;
@@ -120,4 +127,5 @@ struct ExplainStmt {
     SelectStmt select;
 };
 
-using Statement = std::variant<CreateTableStmt, InsertStmt, SelectStmt, DeleteStmt, ExplainStmt>;
+using Statement = std::variant<CreateTableStmt, CreateIndexStmt, InsertStmt, SelectStmt,
+                               DeleteStmt, ExplainStmt>;

@@ -11,6 +11,7 @@ namespace {
 
 const std::string TABLES_NAME = "__tables";
 const std::string COLUMNS_NAME = "__columns";
+const std::string INDEXES_NAME = "__indexes";
 
 // The hardcoded schemas of the system tables.
 const Schema TABLES_SCHEMA{{
@@ -23,6 +24,13 @@ const Schema COLUMNS_SCHEMA{{
     {"position", ColumnType::Int},
     {"name", ColumnType::Text},
     {"type", ColumnType::Int},
+}};
+
+const Schema INDEXES_SCHEMA{{
+    {"name", ColumnType::Text},
+    {"table_name", ColumnType::Text},
+    {"column_name", ColumnType::Text},
+    {"root_page", ColumnType::Int},
 }};
 
 [[noreturn]] void corrupt(const std::string& why) {
@@ -52,13 +60,19 @@ Catalog::SystemPages Catalog::bootstrap(BufferPool& pool, PageAllocator& allocat
     SystemPages pages;
     pages.tables = TableHeap::create(pool, allocator);
     pages.columns = TableHeap::create(pool, allocator);
+    pages.indexes = create_indexes_table(pool, allocator);
     return pages;
+}
+
+page_id_t Catalog::create_indexes_table(BufferPool& pool, PageAllocator& allocator) {
+    return TableHeap::create(pool, allocator);
 }
 
 Catalog::Catalog(BufferPool& pool, PageAllocator& allocator, SystemPages pages)
     : pool_(pool), allocator_(allocator) {
     sys_tables_ = &register_table(TABLES_NAME, TABLES_SCHEMA, pages.tables, true);
     sys_columns_ = &register_table(COLUMNS_NAME, COLUMNS_SCHEMA, pages.columns, true);
+    sys_indexes_ = &register_table(INDEXES_NAME, INDEXES_SCHEMA, pages.indexes, true);
 
     // 1. Gather every column, grouped by table: table -> (position -> column).
     std::map<std::string, std::map<int64_t, Column>> columns_by_table;
@@ -105,6 +119,83 @@ Catalog::Catalog(BufferPool& pool, PageAllocator& allocator, SystemPages pages)
         }
         register_table(name, std::move(schema), static_cast<page_id_t>(first_page), false);
     }
+
+    // 3. Open each index (tables must already be loaded).
+    TableScan index_scan(*sys_indexes_->heap);
+    while (auto entry = index_scan.next()) {
+        Tuple row = deserialize_tuple(INDEXES_SCHEMA, entry->second);
+        const auto& name = std::get<std::string>(row[0]);
+        const auto& table_name = std::get<std::string>(row[1]);
+        const auto& column_name = std::get<std::string>(row[2]);
+        int64_t root = std::get<int64_t>(row[3]);
+
+        TableInfo* table = find_table(table_name);
+        if (!table || table->is_system) corrupt("index " + name + " is on unknown table");
+        auto column = table->schema.find(column_name);
+        if (!column || table->schema.columns[*column].type != ColumnType::Int) {
+            corrupt("index " + name + " is on a bad column");
+        }
+        if (root <= 0 || root >= allocator_.num_pages()) corrupt("bad root page for index " + name);
+        if (indexes_.count(name)) corrupt("duplicate index " + name);
+        register_index(name, *table, *column, static_cast<page_id_t>(root));
+    }
+}
+
+IndexInfo& Catalog::register_index(const std::string& name, TableInfo& table, std::size_t column,
+                                   page_id_t root) {
+    auto info = std::make_unique<IndexInfo>();
+    info->name = name;
+    info->table = &table;
+    info->column = column;
+    info->tree = std::make_unique<BPlusTree>(pool_, allocator_, root);
+    IndexInfo& ref = *info;
+    indexes_[name] = std::move(info);
+    table.indexes.push_back(&ref);
+    return ref;
+}
+
+IndexInfo& Catalog::create_index(const std::string& name, const std::string& table_name,
+                                 const std::string& column_name) {
+    validate_identifier(name, "Index");
+    if (name.rfind("__", 0) == 0) {
+        throw DbError("Index names starting with __ are reserved");
+    }
+    if (indexes_.count(name)) {
+        throw DbError("Index already exists: " + name);
+    }
+    TableInfo* table = find_table(table_name);
+    if (!table) throw DbError("No such table: " + table_name);
+    if (table->is_system) throw DbError("Can't index system table " + table_name);
+    auto column = table->schema.find(column_name);
+    if (!column) throw DbError("No column " + column_name + " in " + table_name);
+    ColumnType type = table->schema.columns[*column].type;
+    if (type != ColumnType::Int) {
+        throw DbError("Only INT columns can be indexed for now (" + column_name + " is " +
+                      type_name(type) + ")");
+    }
+    for (const IndexInfo* existing : table->indexes) {
+        if (existing->column == *column) {
+            throw DbError("Column " + column_name + " is already indexed by " + existing->name);
+        }
+    }
+
+    // Build the tree from the rows already in the table.
+    IndexInfo& index = register_index(name, *table, *column, BPlusTree::create(pool_, allocator_));
+    TableScan scan(*table->heap);
+    while (auto entry = scan.next()) {
+        Tuple row = deserialize_tuple(table->schema, entry->second);
+        index.tree->insert(IndexKey{std::get<int64_t>(row[*column]), entry->first});
+    }
+
+    sys_indexes_->heap->insert(serialize_tuple(
+        INDEXES_SCHEMA,
+        {name, table_name, column_name, static_cast<int64_t>(index.tree->root())}));
+    return index;
+}
+
+IndexInfo* Catalog::find_index(const std::string& name) {
+    auto it = indexes_.find(name);
+    return it == indexes_.end() ? nullptr : it->second.get();
 }
 
 TableInfo& Catalog::register_table(const std::string& name, Schema schema, page_id_t first_page,

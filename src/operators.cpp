@@ -1,6 +1,7 @@
 #include "operators.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 // ---- SeqScan ----
 
@@ -20,6 +21,81 @@ std::optional<Row> SeqScanOp::next() {
 
 std::string SeqScanOp::describe() const {
     return "SeqScan " + table_.name + (alias_ != table_.name ? " AS " + alias_ : "");
+}
+
+// ---- KeyRange ----
+
+void KeyRange::restrict(BinaryOp op, int64_t value) {
+    switch (op) {
+        case BinaryOp::Eq:
+            lo = std::max(lo, value);
+            hi = std::min(hi, value);
+            break;
+        case BinaryOp::GreaterEq:
+            lo = std::max(lo, value);
+            break;
+        case BinaryOp::LessEq:
+            hi = std::min(hi, value);
+            break;
+        // Strict bounds become inclusive ones: id > 5 is id >= 6. Careful at
+        // the ends: nothing is > INT64_MAX.
+        case BinaryOp::Greater:
+            if (value == INT64_MAX) empty = true;
+            else lo = std::max(lo, value + 1);
+            break;
+        case BinaryOp::Less:
+            if (value == INT64_MIN) empty = true;
+            else hi = std::min(hi, value - 1);
+            break;
+        default:
+            throw std::logic_error("KeyRange::restrict: not a comparison");
+    }
+    if (lo > hi) empty = true;
+}
+
+std::string KeyRange::describe(const std::string& column) const {
+    if (empty) return "no rows";
+    if (lo == hi) return column + " = " + std::to_string(lo);
+    std::string s;
+    if (lo != INT64_MIN) s = column + " >= " + std::to_string(lo);
+    if (hi != INT64_MAX) s += (s.empty() ? "" : " AND ") + column + " <= " + std::to_string(hi);
+    return s.empty() ? "all" : s;
+}
+
+// ---- IndexScan ----
+
+IndexScanOp::IndexScanOp(TableInfo& table, const std::string& alias, IndexInfo& index,
+                         KeyRange range)
+    : table_(table), alias_(alias), index_(index), range_(range) {
+    for (const Column& column : table.schema.columns) {
+        output_.push_back({alias, column.name, column.type});
+    }
+}
+
+void IndexScanOp::open() {
+    done_ = range_.empty;
+    if (!done_) cursor_.emplace(index_.tree->seek(range_.lo));
+}
+
+std::optional<Row> IndexScanOp::next() {
+    if (done_) return std::nullopt;
+    auto key = cursor_->next();
+    // Entries are sorted, so the first one past `hi` ends the scan.
+    if (!key || key->value > range_.hi) {
+        done_ = true;
+        return std::nullopt;
+    }
+    auto bytes = table_.heap->get(key->rid);
+    if (!bytes) {
+        throw std::runtime_error("Corrupt index " + index_.name + ": points at a missing row");
+    }
+    return Row{deserialize_tuple(table_.schema, *bytes), key->rid};
+}
+
+std::string IndexScanOp::describe() const {
+    const std::string& column = table_.schema.columns[index_.column].name;
+    return "IndexScan " + table_.name + (alias_ != table_.name ? " AS " + alias_ : "") +
+           " USING " + index_.name + " (" + range_.describe(column) + ")";
 }
 
 // ---- Filter ----

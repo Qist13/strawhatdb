@@ -9,6 +9,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 # Everything except main(), so tests can link against it too.
 add_library(strawhat_core
+    src/btree.cpp
     src/buffer_pool.cpp
     src/catalog.cpp
     src/database.cpp
@@ -51,3 +52,11 @@ add_test(NAME parser_test COMMAND parser_test)
 add_executable(executor_test tests/executor_test.cpp)
 target_link_libraries(executor_test PRIVATE strawhat_core)
 add_test(NAME executor_test COMMAND executor_test)
+
+add_executable(btree_test tests/btree_test.cpp)
+target_link_libraries(btree_test PRIVATE strawhat_core)
+add_test(NAME btree_test COMMAND btree_test)
+
+add_executable(index_test tests/index_test.cpp)
+target_link_libraries(index_test PRIVATE strawhat_core)
+add_test(NAME index_test COMMAND index_test)

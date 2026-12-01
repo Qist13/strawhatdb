@@ -14,10 +14,11 @@ constexpr std::size_t DEFAULT_POOL_SIZE = 64;  // frames = 256 KiB of cache
 // One database file: owns the disk manager, buffer pool, page allocator and
 // catalog.
 //
-// File format (version 3):
-//   page 0     header: magic, version, num_pages, first pages of the two
+// File format (version 4):
+//   page 0     header: magic, version, num_pages, first pages of the three
 //              system tables
-//   page 1..   slotted pages; each table is a linked list of them
+//   page 1..   slotted pages (each table is a linked list of them) and
+//              B+tree pages (one tree per index)
 class Database {
 public:
     // Opens (or creates) the database file. Throws std::runtime_error.

@@ -1,5 +1,6 @@
 #include "planner.h"
 
+#include <map>
 #include <set>
 
 #include "error.h"
@@ -42,13 +43,95 @@ const Expr& resolve_order_expr(const Expr& expr, const SelectStmt& stmt) {
     return expr;
 }
 
+// `a AND b AND c` -> [a, b, c]
+void split_conjuncts(const Expr& expr, std::vector<const Expr*>& out) {
+    auto* binary = std::get_if<BinaryExpr>(&expr.node);
+    if (binary && binary->op == BinaryOp::And) {
+        split_conjuncts(*binary->left, out);
+        split_conjuncts(*binary->right, out);
+    } else {
+        out.push_back(&expr);
+    }
+}
+
+bool is_comparison(BinaryOp op) {
+    return op == BinaryOp::Eq || op == BinaryOp::Less || op == BinaryOp::LessEq ||
+           op == BinaryOp::Greater || op == BinaryOp::GreaterEq;
+}
+
+// `5 < id` means `id > 5`.
+BinaryOp flip(BinaryOp op) {
+    switch (op) {
+        case BinaryOp::Less: return BinaryOp::Greater;
+        case BinaryOp::LessEq: return BinaryOp::GreaterEq;
+        case BinaryOp::Greater: return BinaryOp::Less;
+        case BinaryOp::GreaterEq: return BinaryOp::LessEq;
+        default: return op;
+    }
+}
+
+// The column of `table` this expression names, if it's a plain column ref.
+std::optional<std::size_t> table_column(const Expr& expr, const TableInfo& table,
+                                        const std::string& alias) {
+    auto* ref = std::get_if<ColumnRefExpr>(&expr.node);
+    if (!ref || (!ref->table.empty() && ref->table != alias)) return std::nullopt;
+    return table.schema.find(ref->name);
+}
+
+// The value of an INT expression with no columns, like `5` or `2 + 3`.
+// Anything else (columns, other types, 1 / 0) just isn't usable for an index.
+std::optional<int64_t> constant_int(const Expr& expr) {
+    try {
+        BoundExprPtr bound = bind_expression(expr, nullptr);
+        if (bound->type != ColumnType::Int) return std::nullopt;
+        return std::get<int64_t>(evaluate(*bound, nullptr));
+    } catch (const DbError&) {
+        return std::nullopt;
+    }
+}
+
 }  // namespace
+
+OperatorPtr plan_table_access(TableInfo& table, const std::string& alias, const Expr* where) {
+    if (where && !table.indexes.empty()) {
+        // Intersect every usable condition into one range per column.
+        std::vector<const Expr*> conjuncts;
+        split_conjuncts(*where, conjuncts);
+        std::map<std::size_t, KeyRange> ranges;
+        for (const Expr* conjunct : conjuncts) {
+            auto* cmp = std::get_if<BinaryExpr>(&conjunct->node);
+            if (!cmp || !is_comparison(cmp->op)) continue;
+            if (auto column = table_column(*cmp->left, table, alias)) {
+                if (auto value = constant_int(*cmp->right)) ranges[*column].restrict(cmp->op, *value);
+            } else if (auto column = table_column(*cmp->right, table, alias)) {
+                if (auto value = constant_int(*cmp->left)) {
+                    ranges[*column].restrict(flip(cmp->op), *value);
+                }
+            }
+        }
+
+        // Pick an index on a constrained column; an exact match beats a range.
+        IndexInfo* best = nullptr;
+        KeyRange best_range;
+        for (IndexInfo* index : table.indexes) {
+            auto it = ranges.find(index->column);
+            if (it == ranges.end()) continue;
+            auto exact = [](const KeyRange& r) { return r.empty || r.lo == r.hi; };
+            if (!best || (exact(it->second) && !exact(best_range))) {
+                best = index;
+                best_range = it->second;
+            }
+        }
+        if (best) return std::make_unique<IndexScanOp>(table, alias, *best, best_range);
+    }
+    return std::make_unique<SeqScanOp>(table, alias);
+}
 
 Plan plan_select(const SelectStmt& stmt, Catalog& catalog) {
     // FROM: start with a scan of the first table...
     std::set<std::string> aliases{stmt.from.alias};
     OperatorPtr root =
-        std::make_unique<SeqScanOp>(lookup_table(catalog, stmt.from.name), stmt.from.alias);
+        plan_table_access(lookup_table(catalog, stmt.from.name), stmt.from.alias, stmt.where.get());
 
     // ...then join each further table onto everything so far (left-deep).
     for (const JoinClause& join : stmt.joins) {

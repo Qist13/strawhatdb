@@ -12,7 +12,7 @@ namespace {
 // identifiers where a type is expected.)
 constexpr std::string_view KEYWORDS[] = {
     "AND",    "AS",    "ASC",    "BY",     "CREATE", "DELETE", "DESC",
-    "EXPLAIN", "FALSE", "FROM",  "INNER",  "INSERT", "INTO",   "JOIN",
+    "EXPLAIN", "FALSE", "FROM",  "INDEX",  "INNER",  "INSERT", "INTO",   "JOIN",
     "LIMIT",  "NOT",   "OFFSET", "ON",     "OR",     "ORDER",  "SELECT",
     "TABLE",  "TRUE",  "VALUES", "WHERE",
 };

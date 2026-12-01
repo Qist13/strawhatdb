@@ -27,6 +27,10 @@ void print_schema(const TableInfo& table) {
         std::cout << column.name << ' ' << type_name(column.type);
     }
     std::cout << ")\n";
+    for (const IndexInfo* index : table.indexes) {
+        std::cout << "  index " << index->name << " ON ("
+                  << table.schema.columns[index->column].name << ")\n";
+    }
 }
 
 // Meta-commands start with '.' and control the REPL itself, not the database.
@@ -108,6 +112,8 @@ void print_result(const Statement& statement, const ExecResult& result) {
         for (const Tuple& line : result.rows) std::cout << value_to_string(line[0]) << '\n';
     } else if (std::holds_alternative<CreateTableStmt>(statement)) {
         std::cout << "Table created.\n";
+    } else if (std::holds_alternative<CreateIndexStmt>(statement)) {
+        std::cout << "Index created.\n";
     } else if (std::holds_alternative<InsertStmt>(statement)) {
         std::cout << "Inserted " << plural(result.rows_affected, "row") << ".\n";
     } else {

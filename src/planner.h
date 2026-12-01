@@ -23,11 +23,23 @@ struct Plan {
 //       Sort              ORDER BY
 //         Filter          WHERE
 //           NestedLoopJoin ...  (one per JOIN, left-deep)
-//             SeqScan     FROM
+//             SeqScan or IndexScan     FROM
 //
 // Sort sits below Projection so ORDER BY can use columns that aren't in
 // the SELECT list.
 Plan plan_select(const SelectStmt& stmt, Catalog& catalog);
+
+// How to read one table: an IndexScan when `where` (may be null) limits an
+// indexed column to a range, otherwise a SeqScan.
+//
+// It looks at the AND-ed parts of `where` of the form
+//   column <op> constant   or   constant <op> column      (op: = < <= > >=)
+// on this table, and intersects them into one range per column. It prefers
+// an index with an exact match (=) over one with a range.
+//
+// The full WHERE still runs as a Filter above the scan; the index just
+// means far fewer rows reach it.
+OperatorPtr plan_table_access(TableInfo& table, const std::string& alias, const Expr* where);
 
 // Looks up a table by name. Throws DbError if missing.
 TableInfo& lookup_table(Catalog& catalog, const std::string& name);

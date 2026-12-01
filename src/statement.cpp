@@ -24,6 +24,11 @@ struct Executor {
         return {};
     }
 
+    ExecResult operator()(const CreateIndexStmt& stmt) {
+        db.catalog().create_index(stmt.index, stmt.table, stmt.column);
+        return {};
+    }
+
     ExecResult operator()(const InsertStmt& stmt) {
         TableInfo& table = lookup_table(db.catalog(), stmt.table);
         require_writable(table);
@@ -52,6 +57,7 @@ struct Executor {
 
         // Build every row first, then insert. A bad value in row 3 means
         // nothing gets inserted, not rows 1 and 2.
+        std::vector<Tuple> tuples;
         std::vector<std::vector<char>> encoded;
         for (const auto& values : stmt.rows) {
             if (values.size() != n) {
@@ -72,10 +78,15 @@ struct Executor {
             if (encoded.back().size() > SlottedPage::MAX_RECORD_SIZE) {
                 throw DbError("Row too large to fit in a page");
             }
+            tuples.push_back(std::move(tuple));
         }
 
-        for (const auto& bytes : encoded) {
-            table.heap->insert(bytes);
+        // Store each row, then add it to every index of the table.
+        for (std::size_t r = 0; r < encoded.size(); ++r) {
+            RID rid = table.heap->insert(encoded[r]);
+            for (IndexInfo* index : table.indexes) {
+                index->tree->insert(IndexKey{std::get<int64_t>(tuples[r][index->column]), rid});
+            }
         }
         return ExecResult{{}, {}, encoded.size()};
     }
@@ -106,7 +117,7 @@ struct Executor {
         TableInfo& table = lookup_table(db.catalog(), stmt.table);
         require_writable(table);
 
-        OperatorPtr source = std::make_unique<SeqScanOp>(table, table.name);
+        OperatorPtr source = plan_table_access(table, table.name, stmt.where.get());
         if (stmt.where) {
             BoundExprPtr predicate = bind_expression(*stmt.where, &source->output());
             if (predicate->type != ColumnType::Bool) {
@@ -116,15 +127,20 @@ struct Executor {
                                                 to_string(*stmt.where));
         }
 
-        // Erasing while scanning is safe: erase leaves a tombstone and
-        // never moves other rows.
-        std::size_t deleted = 0;
+        // First find every row to delete, then delete them. Changing a table
+        // or index while a scan is still walking it is a classic source of
+        // bugs (rows skipped or visited twice), so don't.
+        std::vector<Row> doomed;
         source->open();
-        while (auto row = source->next()) {
-            table.heap->erase(*row->rid);
-            ++deleted;
+        while (auto row = source->next()) doomed.push_back(std::move(*row));
+
+        for (const Row& row : doomed) {
+            for (IndexInfo* index : table.indexes) {
+                index->tree->erase(IndexKey{std::get<int64_t>(row.values[index->column]), *row.rid});
+            }
+            table.heap->erase(*row.rid);
         }
-        return ExecResult{{}, {}, deleted};
+        return ExecResult{{}, {}, doomed.size()};
     }
 };
 

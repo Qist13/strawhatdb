@@ -73,6 +73,40 @@ private:
     std::optional<TableScan> scan_;
 };
 
+// An inclusive range of INT values, lo <= value <= hi, built up from
+// conditions like `id > 3 AND id <= 10`.
+struct KeyRange {
+    int64_t lo = INT64_MIN;
+    int64_t hi = INT64_MAX;
+    bool empty = false;  // e.g. `id > 5 AND id < 3`: no value can match
+
+    // Narrows the range by `column <op> value`. op must be =, <, <=, > or >=.
+    void restrict(BinaryOp op, int64_t value);
+    // e.g. "id = 5", "id >= 3 AND id <= 10", "id <= 9"
+    std::string describe(const std::string& column) const;
+};
+
+// Reads only the rows whose indexed column falls in a range: seeks the
+// B+tree to the start of the range, walks the leaves until the end of the
+// range, and fetches each row from the heap by its RID.
+//
+// Rows come out in index order, not table order.
+class IndexScanOp : public Operator {
+public:
+    IndexScanOp(TableInfo& table, const std::string& alias, IndexInfo& index, KeyRange range);
+    void open() override;
+    std::optional<Row> next() override;
+    std::string describe() const override;
+
+private:
+    TableInfo& table_;
+    std::string alias_;
+    IndexInfo& index_;
+    KeyRange range_;
+    std::optional<BPlusTree::Cursor> cursor_;
+    bool done_ = true;
+};
+
 // Passes on only the rows where the predicate is true.
 class FilterOp : public Operator {
 public:
