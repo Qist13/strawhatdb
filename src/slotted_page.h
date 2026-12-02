@@ -51,6 +51,12 @@ public:
     // compaction. Returns false if there was no live record there.
     bool erase(slot_id_t slot);
 
+    // Replaces a live record, keeping its slot number. Returns false (and
+    // changes nothing) if the new version doesn't fit in this page; the
+    // caller must then move the record elsewhere. Throws std::logic_error
+    // if there's no live record at slot.
+    bool update(slot_id_t slot, std::span<const char> record);
+
     uint16_t num_slots() const;
 
     // Next page in the same table, or 0 if this is the last one.

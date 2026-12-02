@@ -106,6 +106,36 @@ void test_next_page_link() {
 
 }  // namespace
 
+void test_update_in_place_and_grow() {
+    Page p;
+    auto a = p.view.insert(bytes_of("aaaaaaaa"));
+    auto b = p.view.insert(bytes_of("bbbb"));
+
+    // Shrink: same slot, new contents.
+    assert(p.view.update(*a, bytes_of("xy")));
+    assert(as_string(*p.view.get(*a)) == "xy");
+    // Grow: still the same slot; b is untouched.
+    assert(p.view.update(*a, bytes_of("a much longer record than before")));
+    assert(as_string(*p.view.get(*a)) == "a much longer record than before");
+    assert(as_string(*p.view.get(*b)) == "bbbb");
+
+    // Fill the page, then grow b using space freed elsewhere (needs compaction).
+    std::vector<char> filler(100, 'f');
+    std::vector<slot_id_t> fillers;
+    while (auto s = p.view.insert(filler)) fillers.push_back(*s);
+    assert(p.view.erase(fillers[0]) && p.view.erase(fillers[5]));
+    std::vector<char> big(150, 'B');
+    assert(p.view.update(*b, big));
+    assert(as_string(*p.view.get(*b)) == std::string(150, 'B'));
+    assert(as_string(*p.view.get(*a)) == "a much longer record than before");
+    assert(as_string(*p.view.get(fillers[1])) == std::string(100, 'f'));
+
+    // Too big for what's left: refused, and nothing changed.
+    std::vector<char> huge(1000, 'H');
+    assert(!p.view.update(*b, huge));
+    assert(as_string(*p.view.get(*b)) == std::string(150, 'B'));
+}
+
 int main() {
     test_insert_and_get();
     test_rejects_empty_and_oversized();
@@ -113,6 +143,7 @@ int main() {
     test_erase_and_reuse_slot();
     test_compaction_keeps_slots_stable();
     test_next_page_link();
+    test_update_in_place_and_grow();
     std::cout << "All slotted page tests passed\n";
     return 0;
 }

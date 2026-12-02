@@ -100,6 +100,26 @@ bool TableHeap::erase(RID rid) {
     return true;
 }
 
+std::optional<RID> TableHeap::update(RID rid, std::span<const char> record) {
+    if (record.size() > SlottedPage::MAX_RECORD_SIZE) {
+        throw DbError("Row too large: " + std::to_string(record.size()) + " bytes (max " +
+                      std::to_string(SlottedPage::MAX_RECORD_SIZE) + ")");
+    }
+    if (!valid_page(rid.page_id)) return std::nullopt;
+    {
+        PageGuard page = pool_.fetch_page(rid.page_id);
+        SlottedPage slotted(page.data());
+        if (!slotted.get(rid.slot)) return std::nullopt;
+        if (slotted.update(rid.slot, record)) {
+            page.mark_dirty();
+            return rid;  // updated in place
+        }
+    }
+    // Doesn't fit in its page any more: move it.
+    erase(rid);
+    return insert(record);
+}
+
 std::optional<std::pair<RID, std::vector<char>>> TableScan::next() {
     while (page_ != 0) {
         // Re-fetch each call instead of holding a pin across calls, so an

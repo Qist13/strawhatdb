@@ -101,6 +101,35 @@ bool SlottedPage::erase(slot_id_t slot) {
     return true;
 }
 
+bool SlottedPage::update(slot_id_t slot, std::span<const char> record) {
+    if (slot >= num_slots() || read_u16(slot_ptr(slot)) == 0) {
+        throw std::logic_error("SlottedPage::update: no record in slot " + std::to_string(slot));
+    }
+    if (record.empty() || record.size() > MAX_RECORD_SIZE) return false;
+    uint16_t offset = read_u16(slot_ptr(slot));
+    uint16_t length = read_u16(slot_ptr(slot) + 2);
+
+    // Same size or smaller: overwrite where it is. Any leftover bytes are
+    // reclaimed by the next compaction.
+    if (record.size() <= length) {
+        std::memcpy(data_ + offset, record.data(), record.size());
+        write_u16(slot_ptr(slot) + 2, static_cast<uint16_t>(record.size()));
+        return true;
+    }
+
+    // Bigger: the old bytes will be freed, so they count as available space.
+    if (total_free_space() + length < record.size()) return false;
+    write_u16(slot_ptr(slot), 0);  // drop the old version...
+    write_u16(slot_ptr(slot) + 2, 0);
+    if (contiguous_free_space() < record.size()) compact();
+    auto new_free_end = static_cast<uint16_t>(free_end() - record.size());
+    std::memcpy(data_ + new_free_end, record.data(), record.size());  // ...write the new one
+    write_u16(data_ + FREE_END_OFFSET, new_free_end);
+    write_u16(slot_ptr(slot), new_free_end);
+    write_u16(slot_ptr(slot) + 2, static_cast<uint16_t>(record.size()));
+    return true;
+}
+
 void SlottedPage::compact() {
     // Copy live records into a scratch page, packed against the end, then
     // copy the record area back. Slots keep their numbers; only offsets change.

@@ -122,10 +122,21 @@ struct DeleteStmt {
     ExprPtr where;  // null = delete every row
 };
 
+// UPDATE users SET age = age + 1, name = 'x' [WHERE expr]
+struct Assignment {
+    std::string column;
+    ExprPtr value;
+};
+struct UpdateStmt {
+    std::string table;
+    std::vector<Assignment> assignments;
+    ExprPtr where;  // null = every row
+};
+
 // EXPLAIN SELECT ...: show the plan instead of running it.
 struct ExplainStmt {
     SelectStmt select;
 };
 
 using Statement = std::variant<CreateTableStmt, CreateIndexStmt, InsertStmt, SelectStmt,
-                               DeleteStmt, ExplainStmt>;
+                               UpdateStmt, DeleteStmt, ExplainStmt>;

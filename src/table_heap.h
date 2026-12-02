@@ -56,6 +56,11 @@ public:
     std::optional<std::vector<char>> get(RID rid);
     // Returns false if there was no live record at rid.
     bool erase(RID rid);
+    // Replaces the record at rid. If the new version still fits in its
+    // page it stays put and keeps its RID; otherwise it moves to wherever
+    // insert() puts it. Returns the record's RID afterwards, or nullopt if
+    // there was no live record at rid. Throws DbError if it's too large.
+    std::optional<RID> update(RID rid, std::span<const char> record);
 
     page_id_t first_page() const { return first_page_; }
 

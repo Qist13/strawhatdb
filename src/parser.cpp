@@ -7,7 +7,8 @@
 // the rules below it. The grammar:
 //
 //   script      := [statement] (';' [statement])* END
-//   statement   := create | index | insert | select | delete | EXPLAIN select
+//   statement   := create | index | insert | select | update | delete
+//                | EXPLAIN select
 //   create      := CREATE TABLE ident '(' ident type (',' ident type)* ')'
 //   index       := CREATE INDEX ident ON ident '(' ident ')'
 //   insert      := INSERT INTO ident ['(' ident (',' ident)* ')']
@@ -22,6 +23,8 @@
 //   table_ref   := ident [[AS] ident]
 //   join        := [INNER] JOIN table_ref ON expr  |  ',' table_ref
 //   order       := expr [ASC | DESC]
+//   update      := UPDATE ident SET ident '=' expr (',' ident '=' expr)*
+//                  [WHERE expr]
 //   delete      := DELETE FROM ident [WHERE expr]
 //
 // Expressions, lowest precedence first. Each level handles one group of
@@ -113,12 +116,13 @@ private:
         if (is_keyword("CREATE")) return parse_create();
         if (is_keyword("INSERT")) return parse_insert();
         if (is_keyword("SELECT")) return parse_select();
+        if (is_keyword("UPDATE")) return parse_update();
         if (is_keyword("DELETE")) return parse_delete();
         if (accept_keyword("EXPLAIN")) {
             if (!is_keyword("SELECT")) error("SELECT after EXPLAIN");
             return ExplainStmt{parse_select_stmt()};
         }
-        error("CREATE, INSERT, SELECT, DELETE or EXPLAIN");
+        error("CREATE, INSERT, SELECT, UPDATE, DELETE or EXPLAIN");
     }
 
     Statement parse_create() {
@@ -268,6 +272,24 @@ private:
             throw ParseError(std::string(clause) + " value out of range", token.position);
         }
         return value;
+    }
+
+    Statement parse_update() {
+        expect_keyword("UPDATE");
+        UpdateStmt stmt;
+        stmt.table = expect_identifier("table name");
+        expect_keyword("SET");
+        do {
+            Assignment assignment;
+            assignment.column = expect_identifier("column name");
+            expect_symbol("=");
+            assignment.value = parse_expr();
+            stmt.assignments.push_back(std::move(assignment));
+        } while (accept_symbol(","));
+        if (accept_keyword("WHERE")) {
+            stmt.where = parse_expr();
+        }
+        return stmt;
     }
 
     Statement parse_delete() {

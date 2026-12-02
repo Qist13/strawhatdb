@@ -60,3 +60,7 @@ add_test(NAME btree_test COMMAND btree_test)
 add_executable(index_test tests/index_test.cpp)
 target_link_libraries(index_test PRIVATE strawhat_core)
 add_test(NAME index_test COMMAND index_test)
+
+add_executable(update_test tests/update_test.cpp)
+target_link_libraries(update_test PRIVATE strawhat_core)
+add_test(NAME update_test COMMAND update_test)

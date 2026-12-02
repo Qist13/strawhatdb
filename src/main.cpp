@@ -116,6 +116,8 @@ void print_result(const Statement& statement, const ExecResult& result) {
         std::cout << "Index created.\n";
     } else if (std::holds_alternative<InsertStmt>(statement)) {
         std::cout << "Inserted " << plural(result.rows_affected, "row") << ".\n";
+    } else if (std::holds_alternative<UpdateStmt>(statement)) {
+        std::cout << "Updated " << plural(result.rows_affected, "row") << ".\n";
     } else {
         std::cout << "Deleted " << plural(result.rows_affected, "row") << ".\n";
     }

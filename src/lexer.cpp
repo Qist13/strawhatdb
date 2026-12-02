@@ -14,7 +14,7 @@ constexpr std::string_view KEYWORDS[] = {
     "AND",    "AS",    "ASC",    "BY",     "CREATE", "DELETE", "DESC",
     "EXPLAIN", "FALSE", "FROM",  "INDEX",  "INNER",  "INSERT", "INTO",   "JOIN",
     "LIMIT",  "NOT",   "OFFSET", "ON",     "OR",     "ORDER",  "SELECT",
-    "TABLE",  "TRUE",  "VALUES", "WHERE",
+    "SET",    "TABLE", "TRUE",   "UPDATE", "VALUES", "WHERE",
 };
 
 bool is_keyword(const std::string& upper) {
