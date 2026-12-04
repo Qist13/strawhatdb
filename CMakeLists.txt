@@ -64,3 +64,7 @@ add_test(NAME index_test COMMAND index_test)
 add_executable(update_test tests/update_test.cpp)
 target_link_libraries(update_test PRIVATE strawhat_core)
 add_test(NAME update_test COMMAND update_test)
+
+add_executable(aggregate_test tests/aggregate_test.cpp)
+target_link_libraries(aggregate_test PRIVATE strawhat_core)
+add_test(NAME aggregate_test COMMAND aggregate_test)

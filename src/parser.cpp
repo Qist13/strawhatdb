@@ -17,6 +17,7 @@
 //   select      := SELECT ('*' | item (',' item)*)
 //                  FROM table_ref (join)*
 //                  [WHERE expr]
+//                  [GROUP BY expr (',' expr)*] [HAVING expr]
 //                  [ORDER BY order (',' order)*]
 //                  [LIMIT INTEGER [OFFSET INTEGER]]
 //   item        := expr [[AS] ident]
@@ -40,6 +41,7 @@
 //   mult        := unary (('*' | '/' | '%') unary)*
 //   unary       := '-' unary | primary
 //   primary     := INTEGER | STRING | TRUE | FALSE | ident ['.' ident]
+//                | function '(' ('*' | expr) ')'    (only COUNT takes *)
 //                | '(' expr ')'
 
 namespace {
@@ -224,6 +226,15 @@ private:
         if (accept_keyword("WHERE")) {
             stmt.where = parse_expr();
         }
+        if (accept_keyword("GROUP")) {
+            expect_keyword("BY");
+            do {
+                stmt.group_by.push_back(parse_expr());
+            } while (accept_symbol(","));
+        }
+        if (accept_keyword("HAVING")) {
+            stmt.having = parse_expr();
+        }
         if (accept_keyword("ORDER")) {
             expect_keyword("BY");
             do {
@@ -399,6 +410,27 @@ private:
         return parse_primary();
     }
 
+    // name '(' ... ')'. The only functions so far are the aggregates.
+    ExprPtr parse_function_call(const Token& name) {
+        static const std::pair<const char*, AggFunc> FUNCTIONS[] = {
+            {"count", AggFunc::Count}, {"sum", AggFunc::Sum}, {"min", AggFunc::Min},
+            {"max", AggFunc::Max},     {"avg", AggFunc::Avg},
+        };
+        std::optional<AggFunc> func;
+        for (const auto& [fname, f] : FUNCTIONS) {
+            if (name.text == fname) func = f;
+        }
+        if (!func) throw ParseError("Unknown function: " + name.text, name.position);
+
+        expect_symbol("(");
+        AggregateExpr call{*func, nullptr};
+        if (!(*func == AggFunc::Count && accept_symbol("*"))) {
+            call.arg = parse_expr();
+        }
+        expect_symbol(")");
+        return std::make_unique<Expr>(Expr{std::move(call)});
+    }
+
     ExprPtr parse_primary() {
         const Token& token = peek();
         switch (token.type) {
@@ -410,6 +442,7 @@ private:
                 return make_literal(token.text);
             case TokenType::Identifier: {
                 advance();
+                if (is_symbol("(")) return parse_function_call(token);
                 ColumnRefExpr ref{"", token.text};
                 if (accept_symbol(".")) {  // table.column
                     ref.table = token.text;
@@ -496,7 +529,21 @@ struct ExprPrinter {
     std::string operator()(const BinaryExpr& e) const {
         return "(" + to_string(*e.left) + " " + to_string(e.op) + " " + to_string(*e.right) + ")";
     }
+    std::string operator()(const AggregateExpr& e) const {
+        return to_string(e.func) + "(" + (e.arg ? to_string(*e.arg) : "*") + ")";
+    }
 };
 }  // namespace
 
 std::string to_string(const Expr& expr) { return std::visit(ExprPrinter{}, expr.node); }
+
+std::string to_string(AggFunc func) {
+    switch (func) {
+        case AggFunc::Count: return "COUNT";
+        case AggFunc::Sum: return "SUM";
+        case AggFunc::Min: return "MIN";
+        case AggFunc::Max: return "MAX";
+        case AggFunc::Avg: return "AVG";
+    }
+    return "?";
+}

@@ -1,6 +1,7 @@
 #include "planner.h"
 
 #include <map>
+#include <optional>
 #include <set>
 
 #include "error.h"
@@ -41,6 +42,89 @@ const Expr& resolve_order_expr(const Expr& expr, const SelectStmt& stmt) {
         }
     }
     return expr;
+}
+
+// Every aggregate call in expr, e.g. both in `SUM(a) + COUNT(*)`.
+void find_aggregates(const Expr& expr, std::vector<const Expr*>& out) {
+    if (std::holds_alternative<AggregateExpr>(expr.node)) {
+        out.push_back(&expr);
+    } else if (auto* u = std::get_if<UnaryExpr>(&expr.node)) {
+        find_aggregates(*u->operand, out);
+    } else if (auto* b = std::get_if<BinaryExpr>(&expr.node)) {
+        find_aggregates(*b->left, out);
+        find_aggregates(*b->right, out);
+    }
+}
+
+// Adds an Aggregate operator on top of root. Returns the map the binder
+// needs for everything above it (see GroupedColumns).
+GroupedColumns plan_aggregate(const SelectStmt& stmt, const std::vector<const Expr*>& order_exprs,
+                              OperatorPtr& root) {
+    if (stmt.items.empty()) {
+        throw DbError("SELECT * can't be used with GROUP BY or aggregates; list the columns");
+    }
+    const Scope& input = root->output();
+    Scope output;
+    GroupedColumns grouped;
+    std::string text;
+
+    // 1. Group keys. A plain column keeps its table and name, so `u.dept`
+    //    and `dept` both still find it.
+    std::vector<BoundExprPtr> keys;
+    for (const ExprPtr& expr : stmt.group_by) {
+        BoundExprPtr bound = bind_expression(*expr, &input);
+        if (auto* column = std::get_if<BoundColumn>(&bound->node)) {
+            output.push_back(input[column->index]);
+        } else {
+            output.push_back({"", to_string(*expr), bound->type});
+        }
+        grouped[to_string(*expr)] = output.size() - 1;
+        keys.push_back(std::move(bound));
+    }
+
+    // 2. Aggregates used anywhere above: SELECT, HAVING, ORDER BY.
+    std::vector<const Expr*> calls;
+    for (const SelectItem& item : stmt.items) find_aggregates(*item.expr, calls);
+    if (stmt.having) find_aggregates(*stmt.having, calls);
+    for (const Expr* expr : order_exprs) find_aggregates(*expr, calls);
+
+    std::vector<AggregateSpec> specs;
+    std::string agg_text;
+    for (const Expr* call_expr : calls) {
+        std::string name = to_string(*call_expr);
+        if (grouped.count(name)) continue;  // same call used twice: compute once
+        const auto& call = std::get<AggregateExpr>(call_expr->node);
+
+        AggregateSpec spec{call.func, nullptr};
+        ColumnType type = ColumnType::Int;
+        if (call.arg) {
+            spec.arg = bind_expression(*call.arg, &input);  // rejects nested aggregates
+            ColumnType arg_type = spec.arg->type;
+            if ((call.func == AggFunc::Sum || call.func == AggFunc::Avg) &&
+                arg_type != ColumnType::Int) {
+                throw DbError(to_string(call.func) + "() needs an int, got " +
+                              type_name(arg_type));
+            }
+            if (call.func == AggFunc::Min || call.func == AggFunc::Max) type = arg_type;
+        }
+        output.push_back({"", name, type});
+        grouped[name] = output.size() - 1;
+        specs.push_back(std::move(spec));
+        agg_text += (agg_text.empty() ? "" : ", ") + name;
+    }
+
+    // e.g. "Aggregate COUNT(*), SUM(age) GROUP BY dept"
+    text = agg_text;
+    if (!stmt.group_by.empty()) {
+        text += std::string(text.empty() ? "" : " ") + "GROUP BY ";
+        for (std::size_t i = 0; i < stmt.group_by.size(); ++i) {
+            text += (i ? ", " : "") + to_string(*stmt.group_by[i]);
+        }
+    }
+
+    root = std::make_unique<AggregateOp>(std::move(root), std::move(keys), std::move(specs),
+                                         std::move(output), text);
+    return grouped;
 }
 
 // `a AND b AND c` -> [a, b, c]
@@ -158,13 +242,41 @@ Plan plan_select(const SelectStmt& stmt, Catalog& catalog) {
                                           to_string(*stmt.where));
     }
 
+    // ORDER BY may name a SELECT alias; look those up first.
+    std::vector<const Expr*> order_exprs;
+    for (const OrderItem& item : stmt.order_by) {
+        order_exprs.push_back(&resolve_order_expr(*item.expr, stmt));
+    }
+
+    // GROUP BY / aggregates. From here on, expressions are bound against
+    // the groups, not the original rows.
+    std::vector<const Expr*> select_aggs;
+    for (const SelectItem& item : stmt.items) find_aggregates(*item.expr, select_aggs);
+    for (const Expr* expr : order_exprs) find_aggregates(*expr, select_aggs);
+    std::optional<GroupedColumns> grouped;
+    if (!stmt.group_by.empty() || stmt.having || !select_aggs.empty()) {
+        grouped = plan_aggregate(stmt, order_exprs, root);
+    }
+    const GroupedColumns* groups = grouped ? &*grouped : nullptr;
+
+    // HAVING
+    if (stmt.having) {
+        BoundExprPtr predicate = bind_expression(*stmt.having, &root->output(), groups);
+        if (predicate->type != ColumnType::Bool) {
+            throw DbError("HAVING condition must be a bool, got " + type_name(predicate->type));
+        }
+        root = std::make_unique<FilterOp>(std::move(root), std::move(predicate),
+                                          to_string(*stmt.having));
+    }
+
     // ORDER BY (bound against the pre-projection columns)
     if (!stmt.order_by.empty()) {
         std::vector<SortKey> keys;
         std::string text;
-        for (const OrderItem& item : stmt.order_by) {
-            const Expr& expr = resolve_order_expr(*item.expr, stmt);
-            keys.push_back({bind_expression(expr, &root->output()), item.descending});
+        for (std::size_t i = 0; i < stmt.order_by.size(); ++i) {
+            const OrderItem& item = stmt.order_by[i];
+            const Expr& expr = *order_exprs[i];
+            keys.push_back({bind_expression(expr, &root->output(), groups), item.descending});
             if (!text.empty()) text += ", ";
             text += to_string(expr) + (item.descending ? " DESC" : "");
         }
@@ -180,7 +292,7 @@ Plan plan_select(const SelectStmt& stmt, Catalog& catalog) {
         Scope output;
         std::string text;
         for (const SelectItem& item : stmt.items) {
-            BoundExprPtr bound = bind_expression(*item.expr, &root->output());
+            BoundExprPtr bound = bind_expression(*item.expr, &root->output(), groups);
             names.push_back(display_name(item));
             output.push_back({"", names.back(), bound->type});
             exprs.push_back(std::move(bound));

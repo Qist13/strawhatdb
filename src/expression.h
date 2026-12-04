@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <string>
 #include <variant>
@@ -58,8 +59,19 @@ struct BoundExpr {
 
 // Resolves names and checks types. scope = nullptr means no row is
 // available (INSERT ... VALUES), so column references are errors.
+// Aggregates (COUNT, SUM, ...) are errors too, unless `grouped` is given.
 // Throws DbError.
-BoundExprPtr bind_expression(const Expr& expr, const Scope* scope);
+//
+// `grouped` is for expressions evaluated after GROUP BY (the SELECT list,
+// HAVING, ORDER BY). Then `scope` is the Aggregate operator's output, and
+// `grouped` maps the text of each group key and aggregate, e.g.
+// "(age / 10)" or "COUNT(*)", to its column in that output. Any
+// subexpression found in the map becomes a reference to that column; a
+// plain column that isn't a group key is an error, since a group has many
+// rows and so many different values for it.
+using GroupedColumns = std::map<std::string, std::size_t>;
+BoundExprPtr bind_expression(const Expr& expr, const Scope* scope,
+                             const GroupedColumns* grouped = nullptr);
 
 // Evaluates against one row (may be nullptr if the expression has no
 // columns). Throws DbError on runtime errors (division by zero, overflow).

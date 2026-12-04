@@ -21,12 +21,17 @@ struct Plan {
 //   Limit
 //     Projection          SELECT list
 //       Sort              ORDER BY
+//         Filter          HAVING
+//           Aggregate     GROUP BY, COUNT(), SUM(), ...
 //         Filter          WHERE
 //           NestedLoopJoin ...  (one per JOIN, left-deep)
 //             SeqScan or IndexScan     FROM
 //
 // Sort sits below Projection so ORDER BY can use columns that aren't in
 // the SELECT list.
+//
+// WHERE filters rows before grouping; HAVING filters groups after, so only
+// HAVING can use aggregates: `WHERE age > 20 ... HAVING COUNT(*) > 1`.
 Plan plan_select(const SelectStmt& stmt, Catalog& catalog);
 
 // How to read one table: an IndexScan when `where` (may be null) limits an

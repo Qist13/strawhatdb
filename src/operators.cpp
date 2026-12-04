@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "error.h"
+
 // ---- SeqScan ----
 
 SeqScanOp::SeqScanOp(TableInfo& table, const std::string& alias) : table_(table), alias_(alias) {
@@ -171,6 +173,93 @@ std::optional<Row> NestedLoopJoinOp::next() {
 
 std::string NestedLoopJoinOp::describe() const {
     return predicate_ ? "NestedLoopJoin ON " + text_ : "NestedLoopJoin (cross)";
+}
+
+// ---- Aggregate ----
+
+AggregateOp::AggregateOp(OperatorPtr child, std::vector<BoundExprPtr> group_by,
+                         std::vector<AggregateSpec> aggregates, Scope output, std::string text)
+    : child_(std::move(child)),
+      group_by_(std::move(group_by)),
+      aggregates_(std::move(aggregates)),
+      text_(std::move(text)) {
+    output_ = std::move(output);
+}
+
+void AggregateOp::accumulate(const AggregateSpec& spec, Accumulator& acc,
+                             const Tuple& row) const {
+    ++acc.count;
+    if (!spec.arg) return;  // COUNT(*)
+    Value v = evaluate(*spec.arg, &row);
+    switch (spec.func) {
+        case AggFunc::Count:
+            break;
+        case AggFunc::Sum:
+        case AggFunc::Avg:
+            if (__builtin_add_overflow(acc.sum, std::get<int64_t>(v), &acc.sum)) {
+                throw DbError("Integer overflow in " + to_string(spec.func) + "()");
+            }
+            break;
+        case AggFunc::Min:
+            if (!acc.best || v < *acc.best) acc.best = std::move(v);
+            break;
+        case AggFunc::Max:
+            if (!acc.best || v > *acc.best) acc.best = std::move(v);
+            break;
+    }
+}
+
+Value AggregateOp::finish(const AggregateSpec& spec, const Accumulator& acc) const {
+    switch (spec.func) {
+        case AggFunc::Count:
+            return acc.count;
+        case AggFunc::Sum:
+            return acc.sum;  // 0 for no rows (standard SQL says NULL)
+        case AggFunc::Avg:
+            if (acc.count == 0) break;
+            return acc.sum / acc.count;  // integer division: no floats yet
+        case AggFunc::Min:
+        case AggFunc::Max:
+            if (acc.best) return *acc.best;
+            break;
+    }
+    throw DbError(to_string(spec.func) + "() of zero rows is NULL, which isn't supported yet");
+}
+
+void AggregateOp::open() {
+    child_->open();
+
+    // group values -> one accumulator per aggregate. A std::map keeps the
+    // groups sorted, so output order is predictable (real databases usually
+    // use a hash table here, and order is then arbitrary).
+    std::map<Tuple, std::vector<Accumulator>> groups;
+    if (group_by_.empty()) groups[Tuple{}];  // the single group, even if no rows arrive
+
+    while (auto row = child_->next()) {
+        Tuple key;
+        for (const auto& expr : group_by_) key.push_back(evaluate(*expr, &row->values));
+        auto& accs = groups[std::move(key)];
+        accs.resize(aggregates_.size());
+        for (std::size_t i = 0; i < aggregates_.size(); ++i) {
+            accumulate(aggregates_[i], accs[i], row->values);
+        }
+    }
+
+    results_.clear();
+    for (auto& [key, accs] : groups) {
+        accs.resize(aggregates_.size());
+        Tuple out = key;
+        for (std::size_t i = 0; i < aggregates_.size(); ++i) {
+            out.push_back(finish(aggregates_[i], accs[i]));
+        }
+        results_.push_back(std::move(out));
+    }
+    pos_ = 0;
+}
+
+std::optional<Row> AggregateOp::next() {
+    if (pos_ >= results_.size()) return std::nullopt;
+    return Row{std::move(results_[pos_++]), std::nullopt};
 }
 
 // ---- Sort ----

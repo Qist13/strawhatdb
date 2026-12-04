@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -157,6 +158,47 @@ private:
     BoundExprPtr predicate_;
     std::string text_;
     std::optional<Row> current_left_;
+};
+
+// One aggregate the Aggregate operator computes, e.g. SUM(age).
+struct AggregateSpec {
+    AggFunc func;
+    BoundExprPtr arg;  // null for COUNT(*)
+};
+
+// Groups its input rows by the GROUP BY values and computes the aggregates
+// for each group. Outputs one row per group: the group values, then the
+// aggregate results.
+//
+// With no GROUP BY, all rows form one group, so there is always exactly one
+// output row, even for an empty input (COUNT(*) = 0).
+//
+// Like Sort, it must read all of its input before returning anything.
+class AggregateOp : public Operator {
+public:
+    AggregateOp(OperatorPtr child, std::vector<BoundExprPtr> group_by,
+                std::vector<AggregateSpec> aggregates, Scope output, std::string text);
+    void open() override;
+    std::optional<Row> next() override;
+    std::string describe() const override { return "Aggregate " + text_; }
+    std::vector<const Operator*> children() const override { return {child_.get()}; }
+
+private:
+    // Running totals for one aggregate in one group.
+    struct Accumulator {
+        int64_t count = 0;
+        int64_t sum = 0;
+        std::optional<Value> best;  // MIN / MAX so far
+    };
+    void accumulate(const AggregateSpec& spec, Accumulator& acc, const Tuple& row) const;
+    Value finish(const AggregateSpec& spec, const Accumulator& acc) const;
+
+    OperatorPtr child_;
+    std::vector<BoundExprPtr> group_by_;
+    std::vector<AggregateSpec> aggregates_;
+    std::string text_;
+    std::vector<Tuple> results_;
+    std::size_t pos_ = 0;
 };
 
 struct SortKey {

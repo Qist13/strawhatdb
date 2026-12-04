@@ -48,15 +48,24 @@ struct BinaryExpr {
     ExprPtr right;
 };
 
+enum class AggFunc { Count, Sum, Min, Max, Avg };
+
+// COUNT(*), SUM(expr), ...: computed over a group of rows, not one row.
+struct AggregateExpr {
+    AggFunc func;
+    ExprPtr arg;  // null for COUNT(*)
+};
+
 // A variant can't contain itself directly, so child expressions are held
 // through unique_ptr<Expr>.
 struct Expr {
-    std::variant<LiteralExpr, ColumnRefExpr, UnaryExpr, BinaryExpr> node;
+    std::variant<LiteralExpr, ColumnRefExpr, UnaryExpr, BinaryExpr, AggregateExpr> node;
 };
 
 // Fully parenthesized, e.g. "(1 + (2 * 3))". Handy for checking precedence.
 std::string to_string(const Expr& expr);
 std::string to_string(BinaryOp op);
+std::string to_string(AggFunc func);  // "COUNT", ...
 
 // ---- Statements ----
 
@@ -105,12 +114,15 @@ struct OrderItem {
 
 // SELECT * | item, ...
 // FROM t [JOIN t2 ON ...]...
-// [WHERE expr] [ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]]
+// [WHERE expr] [GROUP BY expr, ...] [HAVING expr]
+// [ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 struct SelectStmt {
     std::vector<SelectItem> items;  // empty = *
     TableRef from;
     std::vector<JoinClause> joins;
     ExprPtr where;                  // null = no WHERE
+    std::vector<ExprPtr> group_by;
+    ExprPtr having;                 // null = no HAVING
     std::vector<OrderItem> order_by;
     std::optional<uint64_t> limit;
     uint64_t offset = 0;

@@ -43,6 +43,9 @@ BoundExprPtr make(ColumnType type, decltype(BoundExpr::node) node) {
 
 struct Binder {
     const Scope* scope;
+    const GroupedColumns* grouped;
+
+    BoundExprPtr bind(const Expr& e) const { return bind_expression(e, scope, grouped); }
 
     BoundExprPtr operator()(const LiteralExpr& e) const {
         return make(type_of(e.value), BoundConstant{e.value});
@@ -52,12 +55,22 @@ struct Binder {
         if (!scope) {
             throw DbError("Column references aren't allowed here: " + e.name);
         }
+        if (grouped) {
+            bool exists = false;
+            for (const ScopeColumn& c : *scope) {
+                if (c.name == e.name && (e.table.empty() || c.table == e.table)) exists = true;
+            }
+            if (!exists) {
+                throw DbError("Column " + e.name +
+                              " must be in GROUP BY or inside an aggregate like COUNT()");
+            }
+        }
         std::size_t index = resolve_column(*scope, e.table, e.name);
         return make((*scope)[index].type, BoundColumn{index});
     }
 
     BoundExprPtr operator()(const UnaryExpr& e) const {
-        BoundExprPtr operand = bind_expression(*e.operand, scope);
+        BoundExprPtr operand = bind(*e.operand);
         ColumnType t = operand->type;
         if (e.op == UnaryOp::Not) {
             if (t != ColumnType::Bool) throw DbError("NOT needs a bool, got " + type_name(t));
@@ -68,8 +81,8 @@ struct Binder {
     }
 
     BoundExprPtr operator()(const BinaryExpr& e) const {
-        BoundExprPtr left = bind_expression(*e.left, scope);
-        BoundExprPtr right = bind_expression(*e.right, scope);
+        BoundExprPtr left = bind(*e.left);
+        BoundExprPtr right = bind(*e.right);
         ColumnType l = left->type;
         ColumnType r = right->type;
         std::string op = to_string(e.op);
@@ -92,6 +105,13 @@ struct Binder {
             result = ColumnType::Int;
         }
         return make(result, BoundBinary{e.op, std::move(left), std::move(right)});
+    }
+
+    // Only reached if the planner didn't compute this aggregate for us.
+    BoundExprPtr operator()(const AggregateExpr& e) const {
+        throw DbError(to_string(e.func) +
+                      "() isn't allowed here (aggregates work in SELECT, HAVING and ORDER BY, "
+                      "and can't be nested)");
     }
 };
 
@@ -173,8 +193,16 @@ struct Evaluator {
 
 }  // namespace
 
-BoundExprPtr bind_expression(const Expr& expr, const Scope* scope) {
-    return std::visit(Binder{scope}, expr.node);
+BoundExprPtr bind_expression(const Expr& expr, const Scope* scope,
+                             const GroupedColumns* grouped) {
+    if (grouped) {
+        // Already computed by the Aggregate operator? Then just read it.
+        auto it = grouped->find(to_string(expr));
+        if (it != grouped->end()) {
+            return make((*scope)[it->second].type, BoundColumn{it->second});
+        }
+    }
+    return std::visit(Binder{scope, grouped}, expr.node);
 }
 
 Value evaluate(const BoundExpr& expr, const Tuple* row) {
